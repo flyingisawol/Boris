@@ -1,0 +1,24 @@
+[package]
+name = "boris-mac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "boris"
+path = "src/main.rs"
+
+[dependencies]
+boris-core.workspace = true
+boris-reader.workspace = true
+boris-nostr.workspace = true
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+dispatch2 = "0.3"
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest = { version = "0.12", default-features = false }
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "mp4", "vorbis", "flac", "wav"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "alloc"] }

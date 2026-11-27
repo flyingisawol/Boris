@@ -1,0 +1,16 @@
+{
+  "name": "boris-save",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Save links to your Boris reading list (Nostr NIP-B0 web bookmarks)",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "nostr-tools": "^2.10.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

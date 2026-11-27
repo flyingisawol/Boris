@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body class="popup">
+  <header><img src="icons/icon-32.png" alt="" /> Boris</header>
+  <section id="unlock" hidden>
+    <p>Unlock to save links this session.</p>
+    <form id="unlock-form">
+      <input id="passphrase" type="password" placeholder="Passphrase" autocomplete="current-password" autofocus />
+      <button type="submit">Unlock &amp; save</button>
+    </form>
+  </section>
+  <section id="setup" hidden>
+    <p>Add your Nostr key to start saving links.</p>
+    <button id="open-options">Set up</button>
+  </section>
+  <section id="result" hidden>
+    <p class="state" id="state">Saving…</p>
+    <p class="title" id="title"></p>
+    <p class="meta" id="meta"></p>
+    <div class="row"><button id="undo" class="secondary" hidden>Undo</button></div>
+  </section>
+  <p class="error" id="error" hidden></p>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+{
+  "_about": "Relays shared by the app and the browser extension (both are built from this file). write: bookmarks, highlights and deletions are published here (plus the user's own NIP-65 write relays), and the app reads from them. indexers: profiles and relay lists only (read). search: extra places to look up notes by id (read; paid-to-write relays are fine here). Checked 2026-11-27: open write access, reachable.",
+  "write": [
+    "wss://nos.lol",
+    "wss://relay.primal.net",
+    "wss://relay.damus.io",
+    "wss://nostr.mom",
+    "wss://relay.nostr.net"
+  ],
+  "indexers": [
+    "wss://purplepag.es"
+  ],
+  "search": [
+    "wss://nostr.wine",
+    "wss://nostr.land",
+    "wss://offchain.pub"
+  ]
+}

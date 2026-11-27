@@ -1,0 +1,21 @@
+[package]
+name = "boris-reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+boris-core.workspace = true
+dom_smoothie = "0.18"
+scraper = "0.24"
+ego-tree = "0.10"
+pulldown-cmark = { version = "0.13", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "charset", "http2"] }
+tokio.workspace = true
+url.workspace = true
+thiserror.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std", "alloc"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }

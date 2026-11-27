@@ -1,0 +1,46 @@
+{
+  "bookmark": {
+    "kind": 39701,
+    "created_at": 1795781775,
+    "tags": [
+      [
+        "d",
+        "example.org/read-me?x=1"
+      ],
+      [
+        "published_at",
+        "1795781775"
+      ],
+      [
+        "title",
+        "Read me"
+      ]
+    ],
+    "content": "A thing to read",
+    "pubkey": "e7756a4dca54a7a618b5b2fdc7b25578952309aa2a589f955c6bf1e89d03e0f6",
+    "id": "1538e227327b5478d6c2b5bfd14ae8612e3db0724d228b3f7b1eacf0027e44c2",
+    "sig": "9c8e2a7e02e3282d57d2cef016a43bfdb9b17a7b9bfcd9a600b8c65cc4b799d127307b41bb580e52fedb936c176a76383aa2dc675d4b1a40378ff1bcd92a94a8"
+  },
+  "deletion": {
+    "kind": 5,
+    "created_at": 1795781775,
+    "tags": [
+      [
+        "e",
+        "1538e227327b5478d6c2b5bfd14ae8612e3db0724d228b3f7b1eacf0027e44c2"
+      ],
+      [
+        "a",
+        "39701:e7756a4dca54a7a618b5b2fdc7b25578952309aa2a589f955c6bf1e89d03e0f6:example.org/read-me?x=1"
+      ],
+      [
+        "k",
+        "39701"
+      ]
+    ],
+    "content": "",
+    "pubkey": "e7756a4dca54a7a618b5b2fdc7b25578952309aa2a589f955c6bf1e89d03e0f6",
+    "id": "696bb5ef476b51c986f1ea9aa00ff9313bfe016a6b05e4930fd8702bd33d0106",
+    "sig": "6aef139965bb0ba648bc5fdee1d78d8db2bcb6a039f19c62f22a41095f4b8940bea0642e4fa2f6c09b3c57c88c8a0281e212df3543ecd73ab84d2e84afa1e96e"
+  }
+}

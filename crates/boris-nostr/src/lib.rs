@@ -1,0 +1,1115 @@
+//! Boris Nostr layer: Keychain-held keys, a local nostrdb store, relays.
+//!
+//! **Local-first.** Every event any relay sends us is stored in nostrdb
+//! (nostr-sdk writes received events into the client's database). Reads go
+//! to nostrdb first and return in microseconds; the network only fills gaps
+//! and refreshes in the background. The `*_local` methods never touch the
+//! network; the others query relays and then answer from the (updated) store.
+//!
+//! The store sits behind nostr-sdk's `NostrDatabase` trait, so swapping
+//! nostrdb (GPL-3.0) for nostr-lmdb (MIT) is a one-line change in [`open_db`].
+
+pub mod keychain;
+pub mod primal;
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use boris_core::events::{
+    build_reading_list, delete_web_bookmark_template, kind, EventTemplate, Highlight, ItemTarget, LongForm, RawEvent,
+    ReadingItem, WebBookmark,
+};
+use boris_core::{note, Document, Meta};
+use nostr_sdk::prelude::*;
+
+pub use nostr::prelude::Keys;
+
+/// Relays shared with the browser extension (`relays.json` at the repo root):
+/// both publish to the same write set and the app reads from all of them.
+#[derive(Debug, serde::Deserialize)]
+pub struct RelayConfig {
+    /// Open relays bookmarks/highlights are published to (and read from).
+    pub write: Vec<String>,
+    /// Profile and relay-list indexers (read only).
+    pub indexers: Vec<String>,
+    /// Extra places to look up notes by id (read only).
+    pub search: Vec<String>,
+}
+
+pub fn relay_config() -> &'static RelayConfig {
+    static CONFIG: std::sync::OnceLock<RelayConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| serde_json::from_str(include_str!("../../../relays.json")).expect("relays.json"))
+}
+
+/// One relay's role and state, for the status view.
+#[derive(Debug, Clone)]
+pub struct RelayReport {
+    pub url: String,
+    pub connected: bool,
+    pub status: String,
+    pub read: bool,
+    pub write: bool,
+}
+
+/// Hard cap for one network query.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Stop early once no new events have arrived for this long.
+const SETTLE: Duration = Duration::from_millis(800);
+/// After the first relay connects, how long to wait for the others.
+const STRAGGLER_WAIT: Duration = Duration::from_millis(1200);
+/// How long a query waits for a first relay connection.
+const CONNECT_WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("{0}")]
+    Nostr(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("No relay accepted the event: {0}")]
+    NotPublished(String),
+}
+
+fn err(e: impl std::fmt::Display) -> SessionError {
+    SessionError::Nostr(e.to_string())
+}
+
+/// Timing log: `~/Library/Logs/Boris/boris.log` (always), and stderr when
+/// `BORIS_DEBUG` is set. A handful of lines per action; truncated at 1 MB.
+pub fn log(msg: impl FnOnce() -> String) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    let line = format!("{:>8.3}s  {}", start.elapsed().as_secs_f64(), msg());
+    if std::env::var_os("BORIS_DEBUG").is_some() {
+        eprintln!("[boris] {line}");
+    }
+    let file = FILE.get_or_init(|| {
+        let dir = Path::new(&std::env::var_os("HOME")?).join("Library/Logs/Boris");
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join("boris.log");
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) {
+            let _ = std::fs::remove_file(&path);
+        }
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        let _ = writeln!(f, "---- launch {} ----", chrono_now());
+        Some(std::sync::Mutex::new(f))
+    });
+    if let Some(f) = file {
+        if let Ok(mut f) = f.lock() {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+fn chrono_now() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    format!("unix {secs}")
+}
+
+fn debug(msg: impl FnOnce() -> String) {
+    log(msg)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Profile {
+    pub name: Option<String>,
+    pub picture: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Session {
+    client: Client,
+    /// Direct handle on the store, for queries the generic adapter gets wrong.
+    ndb: Option<nostr_ndb::NdbDatabase>,
+    /// Set once the user's own NIP-65 relays have been added.
+    user_relays: Arc<tokio::sync::OnceCell<bool>>,
+    pubkey: PublicKey,
+    /// The local signing key (from the Keychain). `None` = read-only session.
+    keys: Option<Keys>,
+}
+
+pub fn now() -> i64 {
+    Timestamp::now().as_secs() as i64
+}
+
+fn to_raw(ev: &Event) -> RawEvent {
+    serde_json::from_value(serde_json::to_value(ev).expect("event json")).expect("raw event")
+}
+
+/// Opens the local event store.
+fn open_db(dir: &Path) -> Option<nostr_ndb::NdbDatabase> {
+    std::fs::create_dir_all(dir).ok()?;
+    match nostr_ndb::NdbDatabase::open(dir) {
+        Ok(db) => Some(db),
+        Err(e) => {
+            eprintln!("[nostr] couldn't open nostrdb at {}: {e} — running without a local store", dir.display());
+            None
+        }
+    }
+}
+
+static POOL: tokio::sync::OnceCell<(Client, Option<nostr_ndb::NdbDatabase>)> = tokio::sync::OnceCell::const_new();
+
+/// Opens the store and starts connecting to relays — before anyone has
+/// signed in, so connections are warm by the time a session needs them.
+/// Idempotent: every caller shares the one pool and store (a store must
+/// only be opened once per process).
+pub async fn preconnect(data_dir: &Path) -> (Client, Option<nostr_ndb::NdbDatabase>) {
+    POOL.get_or_init(|| async {
+        let t = Instant::now();
+        let ndb = open_db(data_dir);
+        let client = match ndb.clone() {
+            Some(db) => Client::builder().database(db).build(),
+            None => Client::new(),
+        };
+        // Roles: the shared write set publishes and reads; indexers and search
+        // relays are read-only (they'd reject or charge for our writes). All
+        // connect in parallel from the start.
+        let config = relay_config();
+        for url in &config.write {
+            let _ = client.add_relay(url.as_str()).capabilities(RelayCapabilities::READ | RelayCapabilities::WRITE).await;
+        }
+        for url in config.indexers.iter().chain(&config.search) {
+            let _ = client.add_relay(url.as_str()).capabilities(RelayCapabilities::READ).await;
+        }
+        client.connect().await; // non-blocking
+        tokio::spawn(primal::warm_up());
+        log(|| format!("pool started in {:.1}ms", t.elapsed().as_secs_f64() * 1000.0));
+        (client, ndb)
+    })
+    .await
+    .clone()
+}
+
+fn reading_list_filter(me: PublicKey) -> Filter {
+    Filter::new().author(me).kinds([
+        Kind::from(kind::WEB_BOOKMARK),
+        Kind::from(kind::BOOKMARK_LIST),
+        Kind::from(kind::BOOKMARK_SET),
+        Kind::from(kind::LEGACY_BOOKMARK_SET),
+        Kind::from(kind::DELETION),
+    ])
+}
+
+fn highlight_filter(target: &ItemTarget) -> Filter {
+    let base = Filter::new().kind(Kind::from(kind::HIGHLIGHT)).limit(500);
+    match target {
+        ItemTarget::Web { url } => base.custom_tag(SingleLetterTag::LOWERCASE_R, url.as_str()),
+        ItemTarget::Article { coordinate } => base.custom_tag(SingleLetterTag::LOWERCASE_A, coordinate.as_str()),
+        ItemTarget::Event { id } => base.custom_tag(SingleLetterTag::LOWERCASE_E, id.as_str()),
+    }
+}
+
+fn article_filter(coordinate: &str) -> Option<(PublicKey, Filter)> {
+    let (_, pk, d) = parse_coordinate(coordinate)?;
+    Some((pk, Filter::new().kind(Kind::LongFormTextNote).author(pk).identifier(d)))
+}
+
+fn latest_article(events: &[RawEvent]) -> Option<LongForm> {
+    events.iter().filter_map(LongForm::from_event).max_by_key(|a| a.created_at)
+}
+
+impl Session {
+    /// Opens a session for the user. `data_dir` holds the nostrdb store.
+    /// Returns immediately: relays connect in the background, and local
+    /// reads work right away.
+    pub async fn connect(keys: Keys, data_dir: &Path) -> Self {
+        Self::open(keys.public_key(), Some(keys), data_dir).await
+    }
+
+    /// Read-only session for any public key (no signing, no private items).
+    pub async fn connect_readonly(pubkey: PublicKey, data_dir: &Path) -> Self {
+        Self::open(pubkey, None, data_dir).await
+    }
+
+    async fn open(pubkey: PublicKey, keys: Option<Keys>, data_dir: &Path) -> Self {
+        let (client, ndb) = preconnect(data_dir).await;
+        Session { client, ndb, user_relays: Default::default(), pubkey, keys }
+    }
+
+    pub fn public_key(&self) -> PublicKey {
+        self.pubkey
+    }
+
+    pub fn npub(&self) -> String {
+        self.pubkey.to_bech32().unwrap_or_default()
+    }
+
+    pub fn can_sign(&self) -> bool {
+        self.keys.is_some()
+    }
+
+    fn signer(&self) -> Result<&Keys, SessionError> {
+        self.keys.as_ref().ok_or_else(|| SessionError::Invalid("Read-only session: add your key to save.".into()))
+    }
+
+    // -----------------------------------------------------------------------
+    // Store and network primitives
+    // -----------------------------------------------------------------------
+
+    /// Reads from the local store only. Never touches the network.
+    async fn local(&self, filter: Filter) -> Vec<RawEvent> {
+        let t = Instant::now();
+        let out: Vec<RawEvent> = match self.client.database().query(filter).await {
+            Ok(events) => events.iter().map(to_raw).collect(),
+            Err(e) => {
+                debug(|| format!("local query failed: {e}"));
+                Vec::new()
+            }
+        };
+        debug(|| format!("local: {} events in {:.1}ms", out.len(), t.elapsed().as_secs_f64() * 1000.0));
+        out
+    }
+
+    /// The relays to query now: waits until every relay has either connected
+    /// or failed, or [`STRAGGLER_WAIT`] after the first one connected —
+    /// whichever comes first (at most `max` overall).
+    async fn connected_relays(&self, max: Duration) -> Vec<RelayUrl> {
+        let start = Instant::now();
+        let mut first_connected: Option<Instant> = None;
+        loop {
+            let relays = self.client.relays().await;
+            let connected: Vec<RelayUrl> =
+                relays.iter().filter(|(_, r)| r.status() == RelayStatus::Connected).map(|(u, _)| u.clone()).collect();
+            let pending = relays
+                .values()
+                .filter(|r| matches!(r.status(), RelayStatus::Initialized | RelayStatus::Pending | RelayStatus::Connecting))
+                .count();
+            if !connected.is_empty() {
+                let first = *first_connected.get_or_insert_with(Instant::now);
+                if pending == 0 || first.elapsed() >= STRAGGLER_WAIT {
+                    return connected;
+                }
+            }
+            if start.elapsed() >= max {
+                return connected;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Queries the *connected* relays. Ends when they have all sent EOSE,
+    /// when results settle, or at [`FETCH_TIMEOUT`]. Relays still connecting
+    /// (or dead) are not waited for, so a miss costs about one round trip.
+    /// Everything received is also written to the local store.
+    async fn fetch(&self, filter: Filter) -> Result<Vec<RawEvent>, SessionError> {
+        self.fetch_from(filter, &[]).await
+    }
+
+    /// Like [`fetch`], additionally querying `extra` relays (added if needed).
+    async fn fetch_from(&self, filter: Filter, extra: &[String]) -> Result<Vec<RawEvent>, SessionError> {
+        self.fetch_inner(filter, extra, true).await
+    }
+
+    /// Queries whichever relays are connected right now — no waiting for
+    /// relays still connecting. For latency-critical lookups (visible rows).
+    async fn fetch_now(&self, filter: Filter, extra: &[String]) -> Result<Vec<RawEvent>, SessionError> {
+        self.fetch_inner(filter, extra, false).await
+    }
+
+    async fn fetch_inner(&self, filter: Filter, extra: &[String], wait_for_stragglers: bool) -> Result<Vec<RawEvent>, SessionError> {
+        use futures::StreamExt;
+        let start = Instant::now();
+        let mut targets = if wait_for_stragglers {
+            self.connected_relays(CONNECT_WAIT).await
+        } else {
+            let now = self.connected_relays(Duration::ZERO).await;
+            if now.is_empty() { self.connected_relays(CONNECT_WAIT).await } else { now }
+        };
+        debug(|| format!("  relays ready after {:.2}s ({} connected)", start.elapsed().as_secs_f64(), targets.len()));
+        // Extra relays (hints): add and connect them all at once, briefly.
+        let new: Vec<RelayUrl> = extra.iter().filter_map(|u| RelayUrl::parse(u).ok()).filter(|u| !targets.contains(u)).collect();
+        if !new.is_empty() {
+            for u in &new {
+                let _ = self.client.add_relay(u).await;
+            }
+            let connects = new.iter().map(|u| self.client.try_connect_relay(u, Duration::from_millis(1500)));
+            futures::future::join_all(connects).await;
+            targets.extend(new);
+        }
+
+        if targets.is_empty() {
+            return Err(SessionError::Nostr("Couldn't connect to any relay. Check your connection.".into()));
+        }
+        let target = ReqTarget::manual(targets.iter().map(|u| (u.clone(), vec![filter.clone()])));
+        let mut stream = self.client.stream_events(target).timeout(FETCH_TIMEOUT).await.map_err(err)?;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut last_new: Option<Instant> = None;
+        let began = Instant::now();
+        loop {
+            let hard = FETCH_TIMEOUT.saturating_sub(began.elapsed());
+            let wait = match last_new {
+                Some(t) => SETTLE.saturating_sub(t.elapsed()).min(hard),
+                None => hard,
+            };
+            match tokio::time::timeout(wait, stream.next()).await {
+                Ok(Some((_, Ok(ev)))) => {
+                    if seen.insert(ev.id) {
+                        out.push(to_raw(&ev));
+                        last_new = Some(Instant::now());
+                    }
+                }
+                Ok(Some((_, Err(_)))) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        debug(|| format!("network: {} events from {} relays in {:.2}s", out.len(), targets.len(), start.elapsed().as_secs_f64()));
+        Ok(out)
+    }
+
+    /// Adds the user's NIP-65 relays (once per session). Returns true the
+    /// first time if that added any relay.
+    pub async fn add_user_relays(&self) -> bool {
+        *self.user_relays.get_or_init(|| self.add_relays_of(self.public_key(), true)).await
+    }
+
+    /// Outbox model: adds `author`'s NIP-65 relays (write relays, or all if
+    /// `all`). Returns true if any relay was new.
+    async fn add_relays_of(&self, author: PublicKey, all: bool) -> bool {
+        let t = Instant::now();
+        let filter = Filter::new().author(author).kind(Kind::RelayList).limit(1);
+        let mut events = self.local(filter.clone()).await;
+        if events.is_empty() {
+            // Relay lists are on the default relays (e.g. purplepag.es): ask
+            // whoever is connected now rather than waiting for stragglers.
+            events = self.fetch_now(filter, &[]).await.unwrap_or_default();
+        }
+        log(|| format!("relay list for {}: {} found in {:.2}s", &author.to_hex()[..8], events.len(), t.elapsed().as_secs_f64()));
+        let Some(latest) = events.iter().max_by_key(|e| e.created_at) else { return false };
+        let mut added = Vec::new();
+        for t in latest.tags_named("r") {
+            let marker = t.get(1).map(String::as_str);
+            if !all && marker == Some("read") {
+                continue;
+            }
+            // The user's own write (or unmarked) relays publish and read; their
+            // read-only relays and other authors' relays are read-only for us.
+            let caps = if all && marker != Some("read") {
+                RelayCapabilities::READ | RelayCapabilities::WRITE
+            } else {
+                RelayCapabilities::READ
+            };
+            if let Some(url) = t.first().filter(|u| u.starts_with("wss://")) {
+                if self.client.add_relay(url.as_str()).capabilities(caps).await.unwrap_or(false) {
+                    added.push(url.clone());
+                }
+            }
+        }
+        if added.is_empty() {
+            return false;
+        }
+        self.client.connect().await;
+        // Give the new relays a moment, without waiting on the slow ones.
+        for url in &added {
+            let _ = self.client.try_connect_relay(url.as_str(), Duration::from_millis(1500)).await;
+        }
+        true
+    }
+
+    async fn publish(&self, template: EventTemplate) -> Result<RawEvent, SessionError> {
+        let tags = template
+            .tags
+            .iter()
+            .map(|t| Tag::parse(t.iter().map(String::as_str)).map_err(|e| SessionError::Invalid(e.to_string())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let event = EventBuilder::new(Kind::from(template.kind), template.content)
+            .tags(tags)
+            .custom_created_at(Timestamp::from(template.created_at as u64))
+            .finalize(self.signer()?)
+            .map_err(err)?;
+        let out = self.client.send_event(&event).await.map_err(err)?;
+        if out.success.is_empty() {
+            let reasons: Vec<String> = out.failed.values().take(3).cloned().collect();
+            return Err(SessionError::NotPublished(reasons.join("; ")));
+        }
+        Ok(to_raw(&event))
+    }
+
+    // -----------------------------------------------------------------------
+    // Reading list
+    // -----------------------------------------------------------------------
+
+    /// The reading list from the local store (instant), with titles already
+    /// known locally filled in.
+    pub async fn reading_list_local(&self) -> Vec<ReadingItem> {
+        let mut list = self.build_list(self.local(reading_list_filter(self.pubkey)).await);
+        self.resolve_titles_local(&mut list).await;
+        list
+    }
+
+    /// Refreshes the reading list from relays (including the user's own),
+    /// then answers from the store. Titles are filled from the store.
+    pub async fn sync_reading_list(&self) -> Result<Vec<ReadingItem>, SessionError> {
+        let filter = reading_list_filter(self.pubkey);
+        let (a, _) = tokio::join!(self.fetch(filter.clone()), self.add_user_relays());
+        a?;
+        // Second pass reaches the user's relays (just added) as well.
+        let _ = self.fetch(filter).await;
+        Ok(self.reading_list_local().await)
+    }
+
+    /// The reading list, progressively: every relay is asked the moment it
+    /// connects (including the user's own relays as soon as they're
+    /// discovered), and `on_update` receives the list — with locally known
+    /// titles — whenever new events have arrived (at most every 150 ms).
+    /// A new user sees their list after the first relay answers; slow or
+    /// dead relays delay nothing. Returns the final list.
+    pub async fn stream_reading_list<F>(&self, mut on_update: F) -> Vec<ReadingItem>
+    where
+        F: FnMut(Vec<ReadingItem>) + Send,
+    {
+        use futures::stream::{SelectAll, StreamExt};
+        let filter = reading_list_filter(self.pubkey);
+        let mut events: HashMap<String, RawEvent> =
+            self.local(filter.clone()).await.into_iter().map(|e| (e.id.clone(), e)).collect();
+        let me = self.clone();
+        let discover = tokio::spawn(async move { me.add_user_relays().await });
+        let start = Instant::now();
+        let mut asked: HashSet<RelayUrl> = HashSet::new();
+        let mut streams = SelectAll::new();
+        let mut dirty = false;
+        let mut emitted_at: Option<Instant> = None;
+        // Relays that are still connecting are waited for until this deadline,
+        // pushed back whenever new relays appear (e.g. the user's own).
+        let mut pending_deadline: Option<Instant> = None;
+        let mut known_relays = 0;
+        loop {
+            let relays = self.client.relays().await;
+            if relays.len() != known_relays {
+                known_relays = relays.len();
+                pending_deadline = Some(Instant::now() + Duration::from_secs(3));
+            }
+            let mut pending = 0;
+            for (url, relay) in &relays {
+                match relay.status() {
+                    RelayStatus::Connected if !asked.contains(url) => {
+                        asked.insert(url.clone());
+                        let target = ReqTarget::single(url.clone(), vec![filter.clone()]);
+                        if let Ok(stream) = self.client.stream_events(target).timeout(FETCH_TIMEOUT).await {
+                            streams.push(stream);
+                        }
+                    }
+                    RelayStatus::Initialized | RelayStatus::Pending | RelayStatus::Connecting => pending += 1,
+                    _ => {}
+                }
+            }
+            let waiting_for_relays = pending > 0 && pending_deadline.is_some_and(|d| Instant::now() < d);
+            let all_answered = streams.is_empty() && !asked.is_empty();
+            if (all_answered && !waiting_for_relays && discover.is_finished()) || start.elapsed() > Duration::from_secs(15) {
+                break;
+            }
+            if streams.is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            } else if let Ok(Some((_, Ok(ev)))) = tokio::time::timeout(Duration::from_millis(100), streams.next()).await {
+                let raw = to_raw(&ev);
+                if events.insert(raw.id.clone(), raw).is_none() {
+                    dirty = true;
+                }
+            }
+            if dirty && emitted_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
+                let mut list = self.build_list(events.values().cloned().collect());
+                self.resolve_titles_local(&mut list).await;
+                if emitted_at.is_none() {
+                    log(|| format!("first list: {} items after {:.2}s", list.len(), start.elapsed().as_secs_f64()));
+                }
+                on_update(list);
+                dirty = false;
+                emitted_at = Some(Instant::now());
+            }
+        }
+        let mut list = self.build_list(events.values().cloned().collect());
+        self.resolve_titles_local(&mut list).await;
+        log(|| format!("list complete: {} items from {} relays in {:.2}s", list.len(), asked.len(), start.elapsed().as_secs_f64()));
+        if dirty {
+            on_update(list.clone());
+        }
+        list
+    }
+
+    /// Every relay in the pool with its role and connection state.
+    pub async fn relay_report(&self) -> Vec<RelayReport> {
+        let mut out: Vec<RelayReport> = self
+            .client
+            .relays()
+            .await
+            .into_iter()
+            .map(|(url, r)| {
+                let caps = r.capabilities();
+                RelayReport {
+                    url: url.to_string(),
+                    connected: r.status() == RelayStatus::Connected,
+                    status: format!("{:?}", r.status()),
+                    read: caps.has_read(),
+                    write: caps.has_write(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| b.write.cmp(&a.write).then(b.connected.cmp(&a.connected)).then(a.url.cmp(&b.url)));
+        out
+    }
+
+    /// Live updates: subscribes to the user's bookmark events from now on
+    /// (saved from the browser extension, another client, …) and calls
+    /// `on_change` shortly after each arrives (events are in the store by then).
+    /// Runs until the client shuts down.
+    pub async fn watch_reading_list<F>(&self, on_change: F)
+    where
+        F: Fn() + Send + 'static,
+    {
+        use futures::StreamExt;
+        let filter = reading_list_filter(self.pubkey).since(Timestamp::now());
+        let mut notifications = self.client.notifications();
+        let id = match self.client.subscribe(filter).await {
+            Ok(out) => out.value.clone(),
+            Err(e) => {
+                log(|| format!("live updates unavailable: {e}"));
+                return;
+            }
+        };
+        log(|| "live updates: watching for new bookmarks".into());
+        while let Some(n) = notifications.next().await {
+            match n {
+                ClientNotification::Event { subscription_id, event, .. } if subscription_id == id => {
+                    log(|| format!("live update: kind {} {}", event.kind.as_u16(), &event.id.to_hex()[..8]));
+                    // nostrdb ingests asynchronously; let the event land first.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    on_change();
+                }
+                ClientNotification::Shutdown => break,
+                _ => {}
+            }
+        }
+    }
+
+    fn build_list(&self, mut events: Vec<RawEvent>) -> Vec<ReadingItem> {
+        for ev in events.iter_mut() {
+            if matches!(ev.kind, kind::BOOKMARK_LIST | kind::BOOKMARK_SET | kind::LEGACY_BOOKMARK_SET) && !ev.content.is_empty() {
+                if let Some(private) = self.decrypt_private_tags(&ev.content) {
+                    ev.tags.extend(private);
+                }
+            }
+        }
+        build_reading_list(&events)
+    }
+
+    /// NIP-51 private items: a JSON tag array encrypted to self (NIP-44, or legacy NIP-04).
+    fn decrypt_private_tags(&self, content: &str) -> Option<Vec<Vec<String>>> {
+        let sk = self.keys.as_ref()?.secret_key();
+        let pk = self.public_key();
+        let plain = if content.contains("?iv=") {
+            nostr::nips::nip04::decrypt(sk, &pk, content).ok()?
+        } else {
+            nostr::nips::nip44::decrypt(sk, &pk, content).ok()?
+        };
+        serde_json::from_str(&plain).ok()
+    }
+
+    /// Diagnostic: bookmark list events in the local store.
+    pub async fn raw_bookmark_lists_local(&self) -> Vec<RawEvent> {
+        let filter = Filter::new()
+            .author(self.public_key())
+            .kinds([Kind::from(kind::BOOKMARK_LIST), Kind::from(kind::BOOKMARK_SET), Kind::from(kind::LEGACY_BOOKMARK_SET)]);
+        self.local(filter).await
+    }
+
+    /// Diagnostic: stored events by id.
+    pub async fn events_local(&self, ids: &[String]) -> Vec<RawEvent> {
+        let ids: Vec<EventId> = ids.iter().filter_map(|i| EventId::from_hex(i).ok()).collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        self.local(Filter::new().ids(ids)).await
+    }
+
+    /// Diagnostic: the raw bookmark list events (public tags only).
+    pub async fn raw_bookmark_lists(&self) -> Vec<RawEvent> {
+        let filter = Filter::new().author(self.public_key()).kinds([Kind::from(kind::BOOKMARK_LIST), Kind::from(kind::BOOKMARK_SET)]);
+        self.fetch(filter).await.unwrap_or_default()
+    }
+
+    // -----------------------------------------------------------------------
+    // Titles and prefetch
+    // -----------------------------------------------------------------------
+
+    /// Fills in titles of bookmarked notes/articles from the local store.
+    pub async fn resolve_titles_local(&self, list: &mut [ReadingItem]) {
+        let (ids, coords) = unresolved(list);
+        if !ids.is_empty() {
+            let events = self.local(Filter::new().ids(ids)).await;
+            // Authors and people mentioned in these notes, by name, from the store.
+            let mut people: Vec<String> = events.iter().map(|e| e.pubkey.clone()).collect();
+            people.extend(events.iter().flat_map(|e| note::nostr_entities(&e.content)).filter_map(|e| entity_pubkey(&e)));
+            let names = self.names_local(&people).await;
+            apply_titles(list, &events, &names);
+        }
+        if !coords.is_empty() {
+            let (authors, ds) = split_coords(&coords);
+            let names = self.names_local(&authors.iter().map(|pk| pk.to_hex()).collect::<Vec<_>>()).await;
+            let events = self.local(Filter::new().kind(Kind::LongFormTextNote).authors(authors).identifiers(ds)).await;
+            apply_titles(list, &events, &names);
+        }
+    }
+
+    /// Display names from the local store only.
+    async fn names_local(&self, pubkeys: &[String]) -> HashMap<String, String> {
+        let pks: HashSet<PublicKey> = pubkeys.iter().filter_map(|p| PublicKey::from_hex(p).ok()).collect();
+        if pks.is_empty() {
+            return HashMap::new();
+        }
+        names_from(&self.local(Filter::new().authors(pks).kind(Kind::Metadata)).await)
+    }
+
+    /// Fetches every bookmarked note and article that isn't stored yet (one
+    /// batch per kind, using relay hints), plus the profiles of their
+    /// authors — so opening any item afterwards is a local read. Then fills
+    /// in titles.
+    /// Titles for the first `visible` rows — one small batch, with the
+    /// Primal fallback. Fills them into `list`.
+    pub async fn prefetch_top(&self, list: &mut [ReadingItem], visible: usize) {
+        let t = Instant::now();
+        self.resolve_titles_local(list).await;
+        let top: Vec<ReadingItem> = list.iter().take(visible).filter(|i| i.title.is_none() && !i.missing).cloned().collect();
+        let (ids, coords) = unresolved(&top);
+        if ids.is_empty() && coords.is_empty() {
+            return;
+        }
+        let hints: Vec<String> = top.iter().filter_map(|i| i.relay_hint.clone()).collect::<HashSet<_>>().into_iter().collect();
+        let relays = async {
+            let notes = async {
+                if !ids.is_empty() {
+                    let _ = self.fetch_now(Filter::new().ids(ids.clone()), &hints).await;
+                }
+            };
+            let articles = async {
+                if !coords.is_empty() {
+                    let (authors, ds) = split_coords(&coords);
+                    let _ = self.fetch_now(Filter::new().kind(Kind::LongFormTextNote).authors(authors).identifiers(ds), &[]).await;
+                }
+            };
+            tokio::join!(notes, articles);
+        };
+        // Visible notes the relays haven't produced within 250ms are also
+        // asked of Primal's cache, in parallel (results are signature-checked).
+        let primal = async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let present: HashSet<String> = self.local(Filter::new().ids(ids.clone())).await.into_iter().map(|e| e.id).collect();
+            let still: Vec<EventId> = ids.iter().filter(|id| !present.contains(&id.to_hex())).copied().collect();
+            self.from_primal(still).await
+        };
+        let (_, from_primal) = tokio::join!(relays, primal);
+        if from_primal > 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await; // nostrdb ingests asynchronously
+        }
+        self.resolve_titles_local(list).await;
+        log(|| format!("visible titles ready in {:.2}s", t.elapsed().as_secs_f64()));
+    }
+
+    pub async fn prefetch(&self, list: &mut [ReadingItem]) {
+        self.resolve_titles_local(list).await;
+        let misses = Misses::load(&self.misses_path());
+        // Recently searched-for and not found anywhere: don't search again yet.
+        for item in list.iter_mut().filter(|i| i.title.is_none()) {
+            item.missing = misses.recent(&item.key());
+        }
+        let (ids, coords) = unresolved(&list.iter().filter(|i| !i.missing).cloned().collect::<Vec<_>>());
+        log(|| format!("prefetch: {} notes, {} articles to fetch ({} skipped as recently missing)", ids.len(), coords.len(), list.iter().filter(|i| i.missing).count()));
+        let hints: Vec<String> = {
+            let set: HashSet<String> = list
+                .iter()
+                .filter(|i| i.title.is_none())
+                .filter_map(|i| i.relay_hint.clone())
+                .collect();
+            set.into_iter().collect()
+        };
+        let notes = async {
+            if !ids.is_empty() {
+                let _ = self.fetch_from(Filter::new().ids(ids), &hints).await;
+            }
+        };
+        let articles = async {
+            if !coords.is_empty() {
+                let (authors, ds) = split_coords(&coords);
+                let _ = self.fetch(Filter::new().kind(Kind::LongFormTextNote).authors(authors).identifiers(ds)).await;
+            }
+        };
+        let network_ok = !self.connected_relays(Duration::ZERO).await.is_empty();
+        tokio::join!(notes, articles);
+        self.resolve_titles_local(list).await;
+        let still: Vec<EventId> = unresolved(&list.iter().filter(|i| !i.missing).cloned().collect::<Vec<_>>()).0;
+        if self.from_primal(still).await > 0 {
+            // nostrdb ingests asynchronously; give it a moment before reading back.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            self.resolve_titles_local(list).await;
+        }
+        if network_ok {
+            let mut misses = misses;
+            for item in list.iter_mut() {
+                let missing = item.title.is_none() && !matches!(item.target, ItemTarget::Web { .. });
+                if missing && !item.missing {
+                    misses.record(&item.key());
+                }
+                item.missing = missing;
+            }
+            misses.save(&self.misses_path());
+        }
+
+        // Authors' names, so notes render with names straight from the store.
+        let ids: Vec<EventId> = list
+            .iter()
+            .filter_map(|i| match &i.target {
+                ItemTarget::Event { id } => EventId::from_hex(id).ok(),
+                _ => None,
+            })
+            .collect();
+        let notes = if ids.is_empty() { Vec::new() } else { self.local(Filter::new().ids(ids)).await };
+        let mut people: Vec<String> = notes.iter().map(|e| e.pubkey.clone()).collect();
+        people.extend(notes.iter().flat_map(|e| note::nostr_entities(&e.content)).filter_map(|e| entity_pubkey(&e)));
+        people.extend(list.iter().filter_map(|i| match &i.target {
+            ItemTarget::Article { coordinate } => parse_coordinate(coordinate).map(|(_, pk, _)| pk.to_hex()),
+            _ => None,
+        }));
+        if !people.is_empty() {
+            self.names(&people).await;
+            // Titles may mention people, and subtitles show authors, whose names just arrived.
+            for item in list.iter_mut().filter(|i| !matches!(i.target, ItemTarget::Web { .. })) {
+                item.title = None;
+            }
+            self.resolve_titles_local(list).await;
+        }
+    }
+
+    /// Last resort for notes no relay returned: Primal's cache. Verified
+    /// events are written to the local store like any relay event.
+    async fn from_primal(&self, ids: Vec<EventId>) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let t = Instant::now();
+        let events = primal::events_by_id(&ids, Duration::from_secs(6)).await;
+        for ev in &events {
+            let _ = self.client.database().save_event(ev).await;
+        }
+        log(|| format!("primal cache: {}/{} events in {:.2}s", events.len(), ids.len(), t.elapsed().as_secs_f64()));
+        events.len()
+    }
+
+    fn misses_path(&self) -> std::path::PathBuf {
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        Path::new(&home).join("Library/Application Support/com.withboris.native/missing-v2.json")
+    }
+
+    // -----------------------------------------------------------------------
+    // Content
+    // -----------------------------------------------------------------------
+
+    /// Any event by id: local store first, then relays (user's, hint).
+    pub async fn fetch_event(&self, id: &str, relay_hint: Option<&str>) -> Result<Option<RawEvent>, SessionError> {
+        let eid = EventId::from_hex(id).map_err(|e| SessionError::Invalid(e.to_string()))?;
+        let filter = Filter::new().id(eid);
+        if let Some(ev) = self.local(filter.clone()).await.into_iter().next() {
+            return Ok(Some(ev));
+        }
+        let extra: Vec<String> = relay_hint.map(str::to_string).into_iter().collect();
+        let (found, _) = tokio::join!(self.fetch_from(filter.clone(), &extra), self.add_user_relays());
+        if let Some(ev) = found?.into_iter().next() {
+            return Ok(Some(ev));
+        }
+        // The user's relays may have just been added: one more try.
+        if let Some(ev) = self.fetch(filter.clone()).await?.into_iter().next() {
+            return Ok(Some(ev));
+        }
+        if self.from_primal(vec![eid]).await > 0 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            return Ok(self.local(filter).await.into_iter().next());
+        }
+        Ok(None)
+    }
+
+    /// A long-form article: local store first, then relays, then the
+    /// author's own relays (outbox).
+    pub async fn fetch_article(&self, coordinate: &str) -> Result<Option<LongForm>, SessionError> {
+        let (pk, filter) = article_filter(coordinate).ok_or_else(|| SessionError::Invalid(coordinate.into()))?;
+        if let Some(a) = latest_article(&self.local(filter.clone()).await) {
+            return Ok(Some(a));
+        }
+        let (found, _) = tokio::join!(self.fetch(filter.clone()), self.add_relays_of(pk, false));
+        if let Some(a) = latest_article(&found?) {
+            return Ok(Some(a));
+        }
+        Ok(latest_article(&self.fetch(filter).await?))
+    }
+
+    /// Highlights already stored locally (instant).
+    pub async fn highlights_local(&self, target: &ItemTarget) -> Vec<Highlight> {
+        let events = match target {
+            ItemTarget::Event { id } => self.local_referencing(kind::HIGHLIGHT, id),
+            _ => self.local(highlight_filter(target)).await,
+        };
+        events.iter().filter_map(Highlight::from_event).collect()
+    }
+
+    /// Stored events of `kind` with an `e` tag pointing at `id`.
+    ///
+    /// nostrdb stores 64-hex `e`-tag values as binary ids, so the generic
+    /// adapter's string tag filter never matches them; query natively instead.
+    fn local_referencing(&self, kind: u16, id: &str) -> Vec<RawEvent> {
+        let (Some(db), Ok(eid)) = (self.ndb.as_ref(), EventId::from_hex(id)) else { return Vec::new() };
+        let ndb: &nostrdb::Ndb = db;
+        let Ok(txn) = nostrdb::Transaction::new(ndb) else { return Vec::new() };
+        let filter = nostrdb::Filter::new().kinds([kind as u64]).event(eid.as_bytes()).limit(500).build();
+        let out: Vec<RawEvent> = ndb
+            .query(&txn, &[filter], 500)
+            .map(|results| {
+                results.iter().filter_map(|r| r.note.json().ok()).filter_map(|j| serde_json::from_str(&j).ok()).collect()
+            })
+            .unwrap_or_default();
+        debug(|| format!("local #e: {} events", out.len()));
+        out
+    }
+
+    /// Highlights refreshed from relays (merged with what's stored).
+    pub async fn highlights_for(&self, target: &ItemTarget) -> Result<Vec<Highlight>, SessionError> {
+        self.fetch(highlight_filter(target)).await?;
+        Ok(self.highlights_local(target).await)
+    }
+
+    /// Display names for pubkeys (hex): local store first, relays for the rest.
+    pub async fn names(&self, pubkeys: &[String]) -> HashMap<String, String> {
+        let pks: Vec<PublicKey> = {
+            let set: HashSet<PublicKey> = pubkeys.iter().filter_map(|p| PublicKey::from_hex(p).ok()).collect();
+            set.into_iter().collect()
+        };
+        if pks.is_empty() {
+            return HashMap::new();
+        }
+        let filter = Filter::new().authors(pks.clone()).kind(Kind::Metadata);
+        let mut out = names_from(&self.local(filter).await);
+        let missing: Vec<PublicKey> = pks.into_iter().filter(|pk| !out.contains_key(&pk.to_hex())).collect();
+        if !missing.is_empty() {
+            if let Ok(events) = self.fetch(Filter::new().authors(missing).kind(Kind::Metadata)).await {
+                out.extend(names_from(&events));
+            }
+        }
+        out
+    }
+
+    /// Renders a note (kind 1, or any text event) as a document, with
+    /// author and mentioned people shown by name.
+    pub async fn note_document(&self, ev: &RawEvent) -> Document {
+        let mut pubkeys = vec![ev.pubkey.clone()];
+        pubkeys.extend(note::nostr_entities(&ev.content).iter().filter_map(|e| entity_pubkey(e)));
+        let names = self.names(&pubkeys).await;
+        let author = names.get(&ev.pubkey).cloned().unwrap_or_else(|| short_npub(&ev.pubkey));
+        let resolve = |entity: &str| -> note::Mention {
+            let link = Some(format!("https://njump.me/{entity}"));
+            match entity_pubkey(entity) {
+                Some(pk) => note::Mention { text: format!("@{}", names.get(&pk).cloned().unwrap_or_else(|| short_npub(&pk))), link },
+                None => note::Mention { text: "\u{2197} nostr link".into(), link },
+            }
+        };
+        Document {
+            meta: Meta { title: format!("Note by {author}"), byline: Some(author), published_at: Some(ev.created_at), ..Default::default() },
+            blocks: note::note_to_blocks(&ev.content, &resolve),
+        }
+    }
+
+    pub async fn profile(&self, pubkey: PublicKey) -> Profile {
+        let filter = Filter::new().author(pubkey).kind(Kind::Metadata).limit(1);
+        let mut events = self.local(filter.clone()).await;
+        if events.is_empty() {
+            events = self.fetch(filter).await.unwrap_or_default();
+        }
+        let Some(ev) = events.iter().max_by_key(|e| e.created_at) else { return Profile::default() };
+        let json: serde_json::Value = serde_json::from_str(&ev.content).unwrap_or_default();
+        let s = |k: &str| json.get(k).and_then(|v| v.as_str()).map(str::to_string).filter(|v| !v.is_empty());
+        Profile { name: s("display_name").or_else(|| s("name")), picture: s("picture") }
+    }
+
+    // -----------------------------------------------------------------------
+    // Writing
+    // -----------------------------------------------------------------------
+
+    /// Saves a link to the reading list (NIP-B0 web bookmark).
+    pub async fn save_web_bookmark(
+        &self,
+        url: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        tags: &[String],
+    ) -> Result<WebBookmark, SessionError> {
+        let template = WebBookmark::template(url, title, description, tags, now()).map_err(|e| SessionError::Invalid(e.to_string()))?;
+        let ev = self.publish(template).await?;
+        WebBookmark::from_event(&ev).ok_or_else(|| SessionError::Invalid("bookmark".into()))
+    }
+
+    /// Signs and publishes a highlight (kind 9802).
+    pub async fn publish_highlight(&self, template: EventTemplate) -> Result<Highlight, SessionError> {
+        let ev = self.publish(template).await?;
+        Highlight::from_event(&ev).ok_or_else(|| SessionError::Invalid("highlight".into()))
+    }
+
+    pub async fn delete_web_bookmark(&self, bookmark: &WebBookmark) -> Result<(), SessionError> {
+        self.publish(delete_web_bookmark_template(bookmark, now())).await.map(|_| ())
+    }
+}
+
+/// Items searched for and not found, with when (unix secs). Retried after 12h.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Misses(HashMap<String, i64>);
+
+impl Misses {
+    const RETRY_AFTER: i64 = 12 * 3600;
+
+    fn load(path: &Path) -> Self {
+        std::fs::read(path).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) {
+        if let Ok(d) = serde_json::to_vec(self) {
+            let _ = std::fs::write(path, d);
+        }
+    }
+
+    fn recent(&self, key: &str) -> bool {
+        self.0.get(key).is_some_and(|&at| now() - at < Self::RETRY_AFTER)
+    }
+
+    fn record(&mut self, key: &str) {
+        self.0.insert(key.to_string(), now());
+    }
+}
+
+/// Unresolved note ids and article coordinates in a list.
+fn unresolved(list: &[ReadingItem]) -> (Vec<EventId>, Vec<String>) {
+    let mut ids = Vec::new();
+    let mut coords = Vec::new();
+    for item in list.iter().filter(|i| i.title.is_none()) {
+        match &item.target {
+            ItemTarget::Event { id } => ids.extend(EventId::from_hex(id).ok()),
+            ItemTarget::Article { coordinate } => coords.push(coordinate.clone()),
+            ItemTarget::Web { .. } => {}
+        }
+    }
+    (ids, coords)
+}
+
+fn split_coords(coords: &[String]) -> (HashSet<PublicKey>, HashSet<String>) {
+    let mut authors = HashSet::new();
+    let mut ds = HashSet::new();
+    for c in coords {
+        if let Some((_, pk, d)) = parse_coordinate(c) {
+            authors.insert(pk);
+            ds.insert(d);
+        }
+    }
+    (authors, ds)
+}
+
+fn apply_titles(list: &mut [ReadingItem], events: &[RawEvent], names: &HashMap<String, String>) {
+    let name = |entity: &str| entity_pubkey(entity).map(|pk| names.get(&pk).cloned().unwrap_or_else(|| short_npub(&pk)));
+    for item in list.iter_mut().filter(|i| i.title.is_none()) {
+        match &item.target {
+            ItemTarget::Event { id } => {
+                let Some(ev) = events.iter().find(|e| &e.id == id) else { continue };
+                item.author = names.get(&ev.pubkey).cloned();
+                item.event_kind = Some(ev.kind);
+                if let Some(a) = LongForm::from_event(ev) {
+                    item.title = Some(a.title);
+                    item.description = a.summary;
+                } else {
+                    // The note's link: an article, or failing that a video file.
+                    item.description = note::article_url(&ev.content)
+                        .or_else(|| note::urls(&ev.content).into_iter().find(|u| boris_core::events::is_video_url(u)));
+                    item.title = note::note_title(&ev.content, 90, &name).or_else(|| {
+                        let urls = note::urls(&ev.content);
+                        if item.description.as_deref().is_some_and(boris_core::events::is_video_url) {
+                            Some("Video".into())
+                        } else if let Some(link) = item.description.as_deref() {
+                            Some(format!("Link: {}", link.split("://").nth(1).unwrap_or(link).split('/').next().unwrap_or(link)))
+                        } else if urls.iter().any(|u| note::is_image_url(u)) {
+                            Some("Image".into())
+                        } else if !urls.is_empty() {
+                            Some("Video".into())
+                        } else {
+                            Some("Note".into())
+                        }
+                    });
+                }
+            }
+            ItemTarget::Article { coordinate } => {
+                let found = events.iter().filter_map(LongForm::from_event).filter(|a| &a.coordinate() == coordinate).max_by_key(|a| a.created_at);
+                if let Some(a) = found {
+                    item.author = names.get(&a.pubkey).cloned();
+                    item.title = Some(a.title);
+                    item.description = a.summary;
+                }
+            }
+            ItemTarget::Web { .. } => {}
+        }
+    }
+}
+
+fn names_from(events: &[RawEvent]) -> HashMap<String, String> {
+    let mut latest: HashMap<&str, &RawEvent> = HashMap::new();
+    for ev in events {
+        if latest.get(ev.pubkey.as_str()).is_none_or(|p| p.created_at < ev.created_at) {
+            latest.insert(&ev.pubkey, ev);
+        }
+    }
+    latest
+        .into_iter()
+        .filter_map(|(pk, ev)| {
+            let json: serde_json::Value = serde_json::from_str(&ev.content).ok()?;
+            let name = ["display_name", "name"]
+                .iter()
+                .find_map(|k| json.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))?;
+            Some((pk.to_string(), name))
+        })
+        .collect()
+}
+
+/// Pubkey (hex) named by an npub/nprofile entity.
+fn entity_pubkey(entity: &str) -> Option<String> {
+    match Nip19::from_bech32(entity).ok()? {
+        Nip19::Pubkey(pk) => Some(pk.to_hex()),
+        Nip19::Profile(p) => Some(p.public_key.to_hex()),
+        _ => None,
+    }
+}
+
+fn short_npub(hex: &str) -> String {
+    PublicKey::from_hex(hex)
+        .ok()
+        .and_then(|pk| pk.to_bech32().ok())
+        .map(|n| format!("{}\u{2026}{}", &n[..10], &n[n.len() - 4..]))
+        .unwrap_or_else(|| hex.chars().take(8).collect())
+}
+
+fn parse_coordinate(c: &str) -> Option<(u16, PublicKey, String)> {
+    let mut parts = c.splitn(3, ':');
+    let k = parts.next()?.parse().ok()?;
+    let pk = PublicKey::from_hex(parts.next()?).ok()?;
+    Some((k, pk, parts.next().unwrap_or_default().to_string()))
+}
+
+/// `naddr1…` for a `kind:pubkey:d` coordinate.
+pub fn naddr(coordinate: &str) -> Option<String> {
+    let (k, pk, d) = parse_coordinate(coordinate)?;
+    let c = Coordinate { kind: Kind::from(k), public_key: pk, identifier: d };
+    Nip19Coordinate::new(c, Vec::<RelayUrl>::new()).to_bech32().ok()
+}
+
+/// `note1…` for a hex event id.
+pub fn nevent(id: &str) -> Option<String> {
+    EventId::from_hex(id).ok()?.to_bech32().ok()
+}
+
+/// Parses an npub or hex public key.
+pub fn parse_public_key(s: &str) -> Option<PublicKey> {
+    PublicKey::parse(s.trim()).ok()
+}

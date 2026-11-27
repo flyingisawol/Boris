@@ -1,0 +1,2573 @@
+//! The application controller: window, panes, menus, and all user actions.
+//!
+//! UI lives on the main thread. Network work runs on a Tokio runtime and
+//! reports back through [`post`], which hops to the main queue and calls
+//! [`Controller::handle`].
+
+use std::cell::{OnceCell, RefCell};
+use std::future::Future;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use boris_core::anchor::find_quote;
+use boris_core::events::{web_bookmark_identifier, ItemTarget, ReadingItem};
+use boris_core::{Document, Highlight};
+use boris_nostr::{keychain, Keys, Session};
+use boris_reader::Reader;
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSControlTextEditingDelegate, NSEventModifierFlags, NSFont,
+    NSImage, NSLineBreakMode, NSMenu, NSMenuItem, NSScrollView, NSSecureTextField, NSSplitViewController, NSSplitViewItem,
+    NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSTextField,
+    NSTextFieldCell, NSTextView, NSTextViewDelegate, NSView, NSViewController, NSWindow, NSWindowStyleMask,
+    NSWorkspace, NSTextDelegate, NSToolbarDelegate,
+};
+use objc2_foundation::{
+    NSAttributedString, NSData, NSInteger, NSMutableAttributedString, NSNotification, NSNotificationCenter, NSObject,
+    NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString, NSURL,
+};
+
+use crate::library::{Library, WARM_COUNT};
+use crate::render::{self, ns, Rendered, COLUMN_WIDTH};
+
+// ---------------------------------------------------------------------------
+// Async plumbing
+// ---------------------------------------------------------------------------
+
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime"))
+}
+
+fn spawn(f: impl Future<Output = ()> + Send + 'static) {
+    runtime().spawn(f);
+}
+
+thread_local! {
+    static CONTROLLER: OnceCell<Retained<Controller>> = const { OnceCell::new() };
+}
+
+/// Messages from background tasks to the UI.
+enum Msg {
+    Connected(Session, Library, ListFeed),
+    Profile(String),
+    List(Result<Vec<ReadingItem>, String>),
+    Document { gen: u64, result: Result<crate::library::Prepared, String> },
+    /// A highlight finished publishing (or failed); `pending` is its placeholder id.
+    HighlightPublished { gen: u64, pending: String, result: Result<Highlight, String> },
+    Highlights { gen: u64, list: Vec<Highlight> },
+    Image { gen: u64, index: usize, bytes: Vec<u8> },
+    Saved(Result<ReadingItem, String>),
+    Deleted(Result<String, String>),
+    /// Development: write a PNG of the window to this path.
+    Snapshot(String),
+    /// Progress text for the status line.
+    Status(String),
+    /// Re-sync the reading list (e.g. after waking from sleep).
+    Refresh,
+    /// Relay roles and states, for the status window.
+    RelayReport(Vec<boris_nostr::RelayReport>),
+    /// One step of a focused highlight fading back to soft.
+    Fade { gen: u64, token: u64, strength: f64 },
+    /// Development: select a row (as a click would).
+    DevSelect(usize),
+    /// Titles resolved in the background, merged into whatever list is shown.
+    Titles(Vec<ReadingItem>),
+    /// Development: flip light/dark.
+    DevToggleTheme,
+    /// Development: select reader text (UTF-16 location, length).
+    DevSelectText(usize, usize),
+    /// Development: click highlight `i` in the highlights column.
+    DevFocusHighlight(usize),
+    /// Development: press play on audio player `i`.
+    DevPlayAudio(usize),
+    /// Development: click an in-document link to this anchor id.
+    DevJump(String),
+}
+
+/// Where the local nostrdb store lives (separate from the Electron build's data).
+fn data_dir() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    std::path::Path::new(&home).join("Library/Application Support/com.withboris.native/nostrdb")
+}
+
+fn article_cache_dir() -> std::path::PathBuf {
+    data_dir().with_file_name("articles")
+}
+
+/// Rows that fit on screen: their titles are fetched first.
+const VISIBLE_ROWS: usize = 15;
+
+/// Background work that follows the *latest* list: one worker resolves
+/// titles for the visible rows, another prepares contents for the top
+/// WARM_COUNT items. Each list update replaces what they work on next, so a
+/// partial first answer never leaves them stuck on a stale list.
+type ListFeed = tokio::sync::watch::Sender<Vec<ReadingItem>>;
+
+fn start_workers(session: Session, library: Library) -> ListFeed {
+    let (tx, rx) = tokio::sync::watch::channel(Vec::<ReadingItem>::new());
+    let mut titles_rx = rx.clone();
+    spawn(async move {
+        while titles_rx.changed().await.is_ok() {
+            let mut list = titles_rx.borrow_and_update().clone();
+            let needs = list.iter().take(VISIBLE_ROWS).any(|i| i.title.is_none() && !i.missing && !matches!(i.target, ItemTarget::Web { .. }));
+            if needs {
+                session.prefetch_top(&mut list, VISIBLE_ROWS).await;
+                post(Msg::Titles(list));
+            }
+        }
+    });
+    let mut warm_rx = rx;
+    spawn(async move {
+        while warm_rx.changed().await.is_ok() {
+            let list = warm_rx.borrow_and_update().clone();
+            if list.is_empty() {
+                continue;
+            }
+            let n = list.len();
+            let ready = library.warm(list).await;
+            post(Msg::Status(format!("{n} to read \u{00B7} {ready} of the newest {} ready offline", WARM_COUNT.min(n))));
+        }
+    });
+    tx
+}
+
+/// Syncs the list from relays, posting it as soon as any relay answers and
+/// whenever it changes; the workers follow along. Then fetches the
+/// remaining titles.
+async fn sync_list(session: &Session, feed: &ListFeed) -> Vec<ReadingItem> {
+    let t = std::time::Instant::now();
+    let mut list = session
+        .stream_reading_list(|list| {
+            if list.is_empty() {
+                return;
+            }
+            feed.send_replace(list.clone());
+            post(Msg::List(Ok(list)));
+        })
+        .await;
+    boris_nostr::log(|| format!("STAGE list synced: {} items in {:.2}s", list.len(), t.elapsed().as_secs_f64()));
+    if list.is_empty() {
+        post(Msg::Status("Nothing saved yet \u{2014} paste a link above to start".into()));
+        return list;
+    }
+    feed.send_replace(list.clone());
+    post(Msg::List(Ok(list.clone())));
+    let t = std::time::Instant::now();
+    session.prefetch(&mut list).await;
+    boris_nostr::log(|| format!("STAGE titles: {:.2}s, {} still untitled", t.elapsed().as_secs_f64(), list.iter().filter(|i| i.title.is_none()).count()));
+    post(Msg::Titles(list.clone()));
+    list
+}
+
+fn library_dir() -> std::path::PathBuf {
+    data_dir().parent().map(|p| p.to_path_buf()).unwrap_or_default()
+}
+
+/// Startup: the list straight from the local store (instant), then a
+/// progressive relay sync. Workers resolve visible titles and prepare the
+/// contents of the top items (documents, images, highlights) as the list
+/// arrives, so opening them needs no network.
+async fn load(session: Session) {
+    let library = Library::new(session.clone(), Reader::new().with_cache(article_cache_dir()), library_dir());
+    let feed = start_workers(session.clone(), library.clone());
+    post(Msg::Connected(session.clone(), library.clone(), feed.clone()));
+    let local = session.reading_list_local().await;
+    boris_nostr::log(|| format!("STAGE local list: {} items ({} untitled)", local.len(), local.iter().filter(|i| i.title.is_none()).count()));
+    if local.is_empty() {
+        post(Msg::Status("Loading your reading list\u{2026}".into()));
+    } else {
+        post(Msg::List(Ok(local.clone())));
+        feed.send_replace(local);
+    }
+    let profile_session = session.clone();
+    spawn(async move {
+        if let Some(name) = profile_session.profile(profile_session.public_key()).await.name {
+            post(Msg::Profile(name));
+        }
+    });
+    sync_list(&session, &feed).await;
+
+    // Safety net: a quiet full re-sync every 15 minutes (the live subscription
+    // covers new saves; this catches anything it missed, e.g. dropped connections).
+    let (periodic, periodic_feed) = (session.clone(), feed.clone());
+    spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15 * 60));
+        tick.tick().await; // the first tick is immediate; we just synced
+        loop {
+            tick.tick().await;
+            boris_nostr::log(|| "periodic re-sync".into());
+            sync_list(&periodic, &periodic_feed).await;
+        }
+    });
+
+    // Live: links saved elsewhere (e.g. the browser extension) appear right away.
+    let (watcher, feed) = (session.clone(), feed.clone());
+    let rt = runtime().handle().clone();
+    session
+        .watch_reading_list(move || {
+            let (session, feed) = (watcher.clone(), feed.clone());
+            rt.spawn(async move {
+                let list = session.reading_list_local().await;
+                if !list.is_empty() {
+                    let n = list.len();
+                    feed.send_replace(list.clone());
+                    post(Msg::List(Ok(list)));
+                    post(Msg::Status(format!("{n} to read \u{00B7} updated just now")));
+                }
+            });
+        })
+        .await;
+}
+
+/// Stored highlights at once, then whatever relays add.
+async fn load_highlights(session: Session, target: ItemTarget, gen: u64) {
+    post(Msg::Highlights { gen, list: session.highlights_local(&target).await });
+    if let Ok(list) = session.highlights_for(&target).await {
+        post(Msg::Highlights { gen, list });
+    }
+}
+
+fn post(msg: Msg) {
+    DispatchQueue::main().exec_async(move || {
+        CONTROLLER.with(|c| {
+            if let Some(c) = c.get() {
+                c.handle(msg);
+            }
+        })
+    });
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Ui {
+    window: Retained<NSWindow>,
+    table: Retained<NSTableView>,
+    field: Retained<NSTextField>,
+    status: Retained<NSTextField>,
+    reader: Retained<NSTextView>,
+    panel: Retained<NSTextView>,
+    theme_item: Retained<objc2_app_kit::NSToolbarItem>,
+    highlight_button: Retained<objc2_app_kit::NSButton>,
+    sidebar_item: Retained<NSSplitViewItem>,
+    filter_control: Retained<objc2_app_kit::NSSegmentedControl>,
+    hl_nav_item: Retained<objc2_app_kit::NSToolbarItem>,
+    hl_nav: Retained<objc2_app_kit::NSSegmentedControl>,
+    hl_count_item: Retained<objc2_app_kit::NSToolbarItem>,
+    hl_count: Retained<NSTextField>,
+    hl_toggle_item: Retained<objc2_app_kit::NSToolbarItem>,
+}
+
+struct Current {
+    item: ReadingItem,
+    doc: Option<Document>,
+    rendered: Option<Rendered>,
+    highlights: Option<Vec<Highlight>>,
+    /// Absolute reader ranges of anchored highlights, parallel to `highlights`.
+    anchors: Vec<Option<NSRange>>,
+    /// What new highlights attach to, and whose work it is (for the `p` tag).
+    highlight_target: Option<ItemTarget>,
+    source_author: Option<String>,
+    /// Event id of the highlight being emphasised (others are soft), and how
+    /// strongly (1.0 full → 0.0 soft) while it fades.
+    focused: Option<String>,
+    focus_strength: f64,
+    /// Bumped on every new focus; fade steps from an older focus are ignored.
+    fade_token: u64,
+    /// Inline audio players in the reader.
+    audio_cards: Vec<AudioCard>,
+}
+
+/// An inline audio player laid over its placeholder in the reader text.
+struct AudioCard {
+    /// UTF-16 index of the placeholder character.
+    index: usize,
+    src: String,
+    card: Retained<objc2_app_kit::NSBox>,
+    button: Retained<objc2_app_kit::NSButton>,
+    slider: Retained<objc2_app_kit::NSSlider>,
+    time: Retained<NSTextField>,
+}
+
+#[derive(Default)]
+struct State {
+    ui: Option<Ui>,
+    session: Option<Session>,
+    reader: Reader,
+    library: Option<Library>,
+    feed: Option<ListFeed>,
+    /// The full reading list.
+    items: Vec<ReadingItem>,
+    /// Indices into `items` of the rows shown (after the filter).
+    view: Vec<usize>,
+    /// `None` = all categories.
+    filter: Option<boris_core::events::Category>,
+    /// Highlights tinted in the reader ("all"), or not ("none").
+    highlights_hidden: bool,
+    current: Option<Current>,
+    gen: u64,
+    scale: f64,
+}
+
+impl State {
+    /// Recomputes the visible rows from the full list and the filter.
+    fn rebuild_view(&mut self) {
+        let filter = self.filter;
+        self.view = self.items.iter().enumerate().filter(|(_, i)| filter.is_none_or(|f| i.category() == f)).map(|(n, _)| n).collect();
+    }
+
+    fn at(&self, row: usize) -> Option<&ReadingItem> {
+        self.items.get(*self.view.get(row)?)
+    }
+
+    fn row_of(&self, key: &str) -> Option<usize> {
+        self.view.iter().position(|&n| self.items[n].key() == key)
+    }
+}
+
+#[derive(Default)]
+pub struct Ivars {
+    state: RefCell<State>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "BorisController"]
+    #[ivars = Ivars]
+    pub struct Controller;
+
+    unsafe impl NSObjectProtocol for Controller {}
+
+    unsafe impl NSApplicationDelegate for Controller {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _n: &NSNotification) {
+            // Open the store and start connecting to relays now, while the
+            // window appears and the user signs in.
+            spawn(async { boris_nostr::preconnect(&data_dir()).await; });
+            self.build_ui();
+            self.sign_in();
+        }
+
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn should_terminate_after_last_window_closed(&self, _app: &NSApplication) -> bool {
+            true
+        }
+    }
+
+    unsafe impl NSTableViewDataSource for Controller {
+        #[unsafe(method(numberOfRowsInTableView:))]
+        fn number_of_rows(&self, _table: &NSTableView) -> NSInteger {
+            self.ivars().state.borrow().view.len() as NSInteger
+        }
+
+        #[unsafe(method(tableView:objectValueForTableColumn:row:))]
+        fn object_value(&self, _table: &NSTableView, _col: Option<&NSTableColumn>, row: NSInteger) -> *mut AnyObject {
+            let state = self.ivars().state.borrow();
+            match state.at(row as usize) {
+                Some(item) => {
+                    let s: Retained<AnyObject> = Retained::into_super(Retained::into_super(Retained::into_super(row_string(item))));
+                    Retained::autorelease_return(s)
+                }
+                None => std::ptr::null_mut(),
+            }
+        }
+    }
+
+    unsafe impl NSTableViewDelegate for Controller {
+        #[unsafe(method(tableViewSelectionDidChange:))]
+        fn selection_did_change(&self, _n: &NSNotification) {
+            let row = self.ui(|ui| ui.table.selectedRow());
+            if let Some(row) = row.filter(|r| *r >= 0) {
+                self.open_item(row as usize);
+            }
+        }
+    }
+
+    unsafe impl NSToolbarDelegate for Controller {
+        #[unsafe(method(toolbarDefaultItemIdentifiers:))]
+        fn toolbar_default_items(&self, _toolbar: &objc2_app_kit::NSToolbar) -> *mut objc2_foundation::NSArray<NSString> {
+            Retained::autorelease_return(toolbar_identifiers())
+        }
+
+        #[unsafe(method(toolbarAllowedItemIdentifiers:))]
+        fn toolbar_allowed_items(&self, _toolbar: &objc2_app_kit::NSToolbar) -> *mut objc2_foundation::NSArray<NSString> {
+            Retained::autorelease_return(toolbar_identifiers())
+        }
+
+        #[unsafe(method(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
+        fn toolbar_item(
+            &self,
+            _toolbar: &objc2_app_kit::NSToolbar,
+            identifier: &NSString,
+            _will_insert: bool,
+        ) -> *mut objc2_app_kit::NSToolbarItem {
+            let id = identifier.to_string();
+            let item = self.ui(|ui| match id.as_str() {
+                THEME_ITEM => Some(ui.theme_item.clone()),
+                HL_NAV_ITEM => Some(ui.hl_nav_item.clone()),
+                HL_COUNT_ITEM => Some(ui.hl_count_item.clone()),
+                HL_TOGGLE_ITEM => Some(ui.hl_toggle_item.clone()),
+                _ => None,
+            });
+            match item.flatten() {
+                Some(item) => Retained::autorelease_return(item),
+                None => std::ptr::null_mut(),
+            }
+        }
+    }
+
+    unsafe impl NSControlTextEditingDelegate for Controller {}
+    unsafe impl NSTextDelegate for Controller {}
+
+    unsafe impl NSTextViewDelegate for Controller {
+        #[unsafe(method(textViewDidChangeSelection:))]
+        fn selection_changed(&self, notification: &NSNotification) {
+            let is_reader = self
+                .ui(|ui| notification.object().is_some_and(|o| std::ptr::eq(&*o as *const AnyObject as *const NSTextView, &*ui.reader)))
+                .unwrap_or(false);
+            if is_reader {
+                self.update_highlight_button();
+            }
+        }
+
+        #[unsafe(method(textView:menu:forEvent:atIndex:))]
+        fn context_menu(&self, text_view: &NSTextView, menu: &NSMenu, _event: &objc2_app_kit::NSEvent, _index: usize) -> *mut NSMenu {
+            let is_reader = self.ui(|ui| std::ptr::eq(&*ui.reader, text_view)).unwrap_or(false);
+            if is_reader && self.selection_to_highlight().is_some() {
+                let mtm = mtm();
+                let item = |title: &str, action: Sel| {
+                    let i = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &ns(title), Some(action), &ns("")) };
+                    unsafe { i.setTarget(Some(self)) };
+                    i
+                };
+                menu.insertItem_atIndex(&item("Highlight", sel!(highlightSelection:)), 0);
+                menu.insertItem_atIndex(&item("Highlight with Comment\u{2026}", sel!(highlightWithComment:)), 1);
+                menu.insertItem_atIndex(&NSMenuItem::separatorItem(mtm), 2);
+            }
+            menu as *const NSMenu as *mut NSMenu
+        }
+
+        #[unsafe(method(textView:clickedOnLink:atIndex:))]
+        fn clicked_on_link(&self, text_view: &NSTextView, link: &AnyObject, _index: usize) -> objc2::runtime::Bool {
+            let is_panel = self.ui(|ui| std::ptr::eq(&*ui.panel, text_view)).unwrap_or(false);
+            let s = if let Some(u) = link.downcast_ref::<NSURL>() {
+                u.absoluteString().map(|s| s.to_string()).unwrap_or_default()
+            } else {
+                link.downcast_ref::<NSString>().map(|s| s.to_string()).unwrap_or_default()
+            };
+            if !is_panel {
+                // Footnotes and other in-page links jump within the reader;
+                // everything else opens in the browser (default behaviour).
+                if let Some(id) = s.strip_prefix(boris_core::document::JUMP_PREFIX) {
+                    self.jump_to_anchor(id);
+                    return objc2::runtime::Bool::YES;
+                }
+                return objc2::runtime::Bool::NO;
+            }
+            if let Some(i) = s.strip_prefix("boris-highlight:").and_then(|n| n.parse::<usize>().ok()) {
+                self.reveal_highlight(i);
+            }
+            objc2::runtime::Bool::YES
+        }
+    }
+
+    impl Controller {
+        #[unsafe(method(saveLink:))]
+        fn action_save_link(&self, _sender: Option<&AnyObject>) {
+            self.save_link();
+        }
+
+        #[unsafe(method(focusSaveField:))]
+        fn action_focus_save(&self, _sender: Option<&AnyObject>) {
+            self.ui(|ui| ui.window.makeFirstResponder(Some(&ui.field)));
+        }
+
+        #[unsafe(method(refresh:))]
+        fn action_refresh(&self, _sender: Option<&AnyObject>) {
+            self.refresh();
+        }
+
+        #[unsafe(method(deleteBookmark:))]
+        fn action_delete(&self, _sender: Option<&AnyObject>) {
+            self.delete_selected();
+        }
+
+        #[unsafe(method(openOriginal:))]
+        fn action_open_original(&self, _sender: Option<&AnyObject>) {
+            self.open_original();
+        }
+
+        #[unsafe(method(biggerText:))]
+        fn action_bigger(&self, _sender: Option<&AnyObject>) {
+            self.zoom(0.1);
+        }
+
+        #[unsafe(method(smallerText:))]
+        fn action_smaller(&self, _sender: Option<&AnyObject>) {
+            self.zoom(-0.1);
+        }
+
+        #[unsafe(method(actualSizeText:))]
+        fn action_actual(&self, _sender: Option<&AnyObject>) {
+            let delta = 1.0 - self.ivars().state.borrow().scale;
+            self.zoom(delta);
+        }
+
+        #[unsafe(method(audioToggle:))]
+        fn action_audio_toggle(&self, sender: Option<&AnyObject>) {
+            let tag = sender.and_then(|s| s.downcast_ref::<objc2_app_kit::NSButton>()).map(|b| b.tag()).unwrap_or(0);
+            self.toggle_audio(tag as usize);
+        }
+
+        #[unsafe(method(audioSeek:))]
+        fn action_audio_seek(&self, sender: Option<&AnyObject>) {
+            let Some(slider) = sender.and_then(|s| s.downcast_ref::<objc2_app_kit::NSSlider>()) else { return };
+            let src = self.ivars().state.borrow().current.as_ref().and_then(|c| c.audio_cards.get(slider.tag() as usize).map(|a| a.src.clone()));
+            if src.is_some() && crate::audio::status().src == src {
+                crate::audio::seek_fraction(slider.doubleValue());
+            }
+        }
+
+        #[unsafe(method(playPauseAudio:))]
+        fn action_play_pause_audio(&self, _sender: Option<&AnyObject>) {
+            if !crate::audio::toggle_current() {
+                self.toggle_audio(0);
+            }
+        }
+
+        #[unsafe(method(audioTick:))]
+        fn action_audio_tick(&self, _timer: Option<&AnyObject>) {
+            self.update_audio_cards();
+        }
+
+        #[unsafe(method(didWake:))]
+        fn action_did_wake(&self, _n: &NSNotification) {
+            // Connections drop during sleep: re-sync once the network is back.
+            boris_nostr::log(|| "woke from sleep: re-sync in 5s".into());
+            spawn(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                post(Msg::Refresh);
+            });
+        }
+
+        #[unsafe(method(relayStatus:))]
+        fn action_relay_status(&self, _sender: Option<&AnyObject>) {
+            let Some(session) = self.ivars().state.borrow().session.clone() else { return };
+            spawn(async move {
+                let report = session.relay_report().await;
+                post(Msg::RelayReport(report));
+            });
+        }
+
+        #[unsafe(method(highlightNav:))]
+        fn action_highlight_nav(&self, sender: Option<&AnyObject>) {
+            let seg = sender.and_then(|s| s.downcast_ref::<objc2_app_kit::NSSegmentedControl>()).map(|c| c.selectedSegment()).unwrap_or(1);
+            self.step_highlight(if seg == 0 { -1 } else { 1 });
+        }
+
+        #[unsafe(method(nextHighlight:))]
+        fn action_next_highlight(&self, _sender: Option<&AnyObject>) {
+            self.step_highlight(1);
+        }
+
+        #[unsafe(method(previousHighlight:))]
+        fn action_previous_highlight(&self, _sender: Option<&AnyObject>) {
+            self.step_highlight(-1);
+        }
+
+        #[unsafe(method(toggleHighlights:))]
+        fn action_toggle_highlights(&self, _sender: Option<&AnyObject>) {
+            self.toggle_highlights();
+        }
+
+        #[unsafe(method(filterChanged:))]
+        fn action_filter_changed(&self, _sender: Option<&AnyObject>) {
+            let segment = self.ui(|ui| ui.filter_control.selectedSegment()).unwrap_or(0);
+            self.set_filter(segment_filter(segment));
+        }
+
+        #[unsafe(method(highlightSelection:))]
+        fn action_highlight(&self, _sender: Option<&AnyObject>) {
+            self.create_highlight(false);
+        }
+
+        #[unsafe(method(highlightWithComment:))]
+        fn action_highlight_comment(&self, _sender: Option<&AnyObject>) {
+            self.create_highlight(true);
+        }
+
+        #[unsafe(method(systemThemeChanged:))]
+        fn action_system_theme_changed(&self, _n: &NSNotification) {
+            // The effective appearance updates just after this notification.
+            DispatchQueue::main().exec_async(|| {
+                CONTROLLER.with(|c| {
+                    if let Some(c) = c.get() {
+                        c.apply_paper();
+                    }
+                })
+            });
+        }
+
+        #[unsafe(method(toggleTheme:))]
+        fn action_toggle_theme(&self, _sender: Option<&AnyObject>) {
+            self.set_dark(!is_dark(mtm()));
+        }
+
+        #[unsafe(method(signOut:))]
+        fn action_sign_out(&self, _sender: Option<&AnyObject>) {
+            self.sign_out();
+        }
+
+        #[unsafe(method(readerResized:))]
+        fn action_reader_resized(&self, _n: &NSNotification) {
+            self.center_column();
+        }
+    }
+);
+
+fn mtm() -> MainThreadMarker {
+    MainThreadMarker::new().expect("main thread")
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+impl Controller {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars::default());
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        {
+            let mut state = this.ivars().state.borrow_mut();
+            state.scale = 1.0;
+            state.reader = Reader::new().with_cache(article_cache_dir());
+        }
+        CONTROLLER.with(|c| {
+            let _ = c.set(this.clone());
+        });
+        this
+    }
+
+    /// Runs `f` with the views. The state borrow is released first: AppKit
+    /// calls back into the controller synchronously (selection changes,
+    /// data source queries), so no borrow may be held across AppKit calls.
+    fn ui<R>(&self, f: impl FnOnce(&Ui) -> R) -> Option<R> {
+        let ui = self.ivars().state.borrow().ui.clone()?;
+        Some(f(&ui))
+    }
+
+    fn set_status(&self, text: &str) {
+        self.ui(|ui| ui.status.setStringValue(&ns(text)));
+    }
+
+    fn build_ui(&self) {
+        let mtm = mtm();
+        let app = NSApplication::sharedApplication(mtm);
+        app.setMainMenu(Some(&build_menu(mtm)));
+
+        // Sidebar: save field (front and centre), reading list, status line.
+        let sidebar = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, 320.0, 720.0));
+        let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(12.0, 680.0, 296.0, 28.0));
+        field.setPlaceholderString(Some(&ns("Save a link — paste and press Return")));
+        field.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+        field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin);
+        unsafe {
+            field.setTarget(Some(self));
+            field.setAction(Some(sel!(saveLink:)));
+        }
+        sidebar.addSubview(&field);
+
+        // Type filter: All · Links · Articles · Notes · Videos.
+        let filter_control = {
+            let symbols = [("asterisk", "All"), ("link", "Links"), ("newspaper", "Articles"), ("note.text", "Notes"), ("play.rectangle", "Videos")];
+            let images: Vec<Retained<NSImage>> = symbols
+                .iter()
+                .filter_map(|(sym, label)| NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(sym), Some(&ns(label))))
+                .collect();
+            let images = objc2_foundation::NSArray::from_retained_slice(&images);
+            let target: &AnyObject = self;
+            let control = unsafe {
+                objc2_app_kit::NSSegmentedControl::segmentedControlWithImages_trackingMode_target_action(
+                    &images,
+                    objc2_app_kit::NSSegmentSwitchTracking::SelectOne,
+                    Some(target),
+                    Some(sel!(filterChanged:)),
+                    mtm,
+                )
+            };
+            control.setFrame(rect(12.0, 644.0, 296.0, 26.0));
+            control.setSegmentDistribution(objc2_app_kit::NSSegmentDistribution::FillEqually);
+            control.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin);
+            let saved = objc2_foundation::NSUserDefaults::standardUserDefaults().stringForKey(&ns(FILTER_KEY)).map(|s| s.to_string());
+            let filter = saved.as_deref().and_then(boris_core::events::Category::from_key);
+            control.setSelectedSegment(filter_segment(filter));
+            self.ivars().state.borrow_mut().filter = filter;
+            sidebar.addSubview(&control);
+            control
+        };
+
+        let table = NSTableView::initWithFrame(NSTableView::alloc(mtm), rect(0.0, 0.0, 320.0, 600.0));
+        let column = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &ns("item"));
+        column.setWidth(300.0);
+        let cell = NSTextFieldCell::new(mtm);
+        cell.setWraps(true);
+        cell.setTruncatesLastVisibleLine(true);
+        cell.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+        unsafe { column.setDataCell(&cell) };
+        table.addTableColumn(&column);
+        table.setHeaderView(None);
+        table.setRowHeight(44.0);
+        table.setStyle(NSTableViewStyle::SourceList);
+        // No focus border around the list when a row is selected.
+        table.setFocusRingType(objc2_app_kit::NSFocusRingType::None);
+        table.setColumnAutoresizingStyle(objc2_app_kit::NSTableViewColumnAutoresizingStyle::FirstColumnOnlyAutoresizingStyle);
+        unsafe {
+            table.setDataSource(Some(ProtocolObject::from_ref(self)));
+            table.setDelegate(Some(ProtocolObject::from_ref(self)));
+        }
+        let table_scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect(0.0, 30.0, 320.0, 606.0));
+        table_scroll.setDocumentView(Some(&table));
+        table_scroll.setHasVerticalScroller(true);
+        table_scroll.setDrawsBackground(false);
+        table_scroll.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        sidebar.addSubview(&table_scroll);
+
+        let status = NSTextField::labelWithString(&ns("Starting…"), mtm);
+        status.setFrame(rect(12.0, 6.0, 296.0, 18.0));
+        status.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        status.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        status.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        status.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        sidebar.addSubview(&status);
+
+        // Reader.
+        let reader_scroll = NSTextView::scrollableTextView(mtm);
+        let reader = reader_scroll.documentView().and_then(|v| v.downcast::<NSTextView>().ok()).expect("text view");
+        reader.setEditable(false);
+        reader.setSelectable(true);
+        reader.setRichText(true);
+        reader.setUsesFindBar(true);
+        reader.setIncrementalSearchingEnabled(true);
+        reader.setTextContainerInset(NSSize::new(48.0, READER_VERTICAL_INSET));
+        // Links keep their own (quiet) styling from the renderer; only a pointer cursor here.
+        unsafe {
+            let keys: [&objc2_foundation::NSAttributedStringKey; 1] = [objc2_app_kit::NSCursorAttributeName];
+            let values: [&AnyObject; 1] = [&objc2_app_kit::NSCursor::pointingHandCursor()];
+            reader.setLinkTextAttributes(Some(&objc2_foundation::NSDictionary::from_slices(&keys, &values)));
+        }
+        reader.setPostsFrameChangedNotifications(true);
+        unsafe {
+            reader.setDelegate(Some(ProtocolObject::from_ref(self)));
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                self,
+                sel!(readerResized:),
+                Some(objc2_app_kit::NSViewFrameDidChangeNotification),
+                Some(&reader),
+            );
+        }
+
+        // Floating "Highlight" button, shown above a selection in the reader.
+        let highlight_button = {
+            let target: &AnyObject = self;
+            let button = match NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("highlighter"), Some(&ns("Highlight"))) {
+                Some(image) => unsafe {
+                    objc2_app_kit::NSButton::buttonWithTitle_image_target_action(&ns("Highlight"), &image, Some(target), Some(sel!(highlightSelection:)), mtm)
+                },
+                None => unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("Highlight"), Some(target), Some(sel!(highlightSelection:)), mtm) },
+            };
+            button.setControlSize(objc2_app_kit::NSControlSize::Small);
+            button.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+            button.setToolTip(Some(&ns("Publish this highlight (\u{21E7}\u{2318}H)")));
+            button.sizeToFit();
+            button.setHidden(true);
+            reader.addSubview(&button);
+            button
+        };
+
+        // Highlights panel.
+        let panel_scroll = NSTextView::scrollableTextView(mtm);
+        let panel = panel_scroll.documentView().and_then(|v| v.downcast::<NSTextView>().ok()).expect("text view");
+        panel.setEditable(false);
+        panel.setSelectable(true);
+        panel.setTextContainerInset(NSSize::new(14.0, 18.0));
+        // Quotes are clickable (focus + scroll to the passage) but shouldn't look
+        // like web links: only a pointer cursor, keeping each quote's own colour
+        // (the focused one is brighter).
+        unsafe {
+            let keys: [&objc2_foundation::NSAttributedStringKey; 1] = [objc2_app_kit::NSCursorAttributeName];
+            let values: [&AnyObject; 1] = [&objc2_app_kit::NSCursor::pointingHandCursor()];
+            panel.setLinkTextAttributes(Some(&objc2_foundation::NSDictionary::from_slices(&keys, &values)));
+        }
+        panel.setDrawsBackground(true);
+        panel.setBackgroundColor(&NSColor::windowBackgroundColor());
+        panel_scroll.setBackgroundColor(&NSColor::windowBackgroundColor());
+        panel.setDelegate(Some(ProtocolObject::from_ref(self)));
+
+        // Split view controller: sidebar | reader | highlights inspector.
+        let split = NSSplitViewController::new(mtm);
+        let sidebar_item = NSSplitViewItem::sidebarWithViewController(&view_controller(mtm, &sidebar));
+        sidebar_item.setMinimumThickness(240.0);
+        sidebar_item.setMaximumThickness(460.0);
+        let reader_item = NSSplitViewItem::splitViewItemWithViewController(&view_controller(mtm, &reader_scroll));
+        reader_item.setMinimumThickness(420.0);
+        let panel_item = NSSplitViewItem::inspectorWithViewController(&view_controller(mtm, &panel_scroll));
+        panel_item.setMinimumThickness(220.0);
+        panel_item.setMaximumThickness(420.0);
+        split.addSplitViewItem(&sidebar_item);
+        split.addSplitViewItem(&reader_item);
+        split.addSplitViewItem(&panel_item);
+        split.splitView().setAutosaveName(Some(&ns("BorisSplit")));
+
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable;
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect(0.0, 0.0, 1360.0, 860.0),
+                style,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        // Apply the saved appearance before anything is shown.
+        if let Some(dark) = saved_theme() {
+            apply_appearance(mtm, dark);
+        }
+        let theme_item = objc2_app_kit::NSToolbarItem::initWithItemIdentifier(objc2_app_kit::NSToolbarItem::alloc(mtm), &ns(THEME_ITEM));
+        theme_item.setLabel(&ns("Appearance"));
+        theme_item.setToolTip(Some(&ns("Switch light / dark (\u{2318}L)")));
+        unsafe {
+            theme_item.setTarget(Some(self));
+            theme_item.setAction(Some(sel!(toggleTheme:)));
+        }
+        theme_item.setImage(theme_icon(is_dark(mtm)).as_deref());
+
+        // Highlight navigation: "2 of 5" ‹ › and show/hide, like macOS Find.
+        let target: &AnyObject = self;
+        let hl_nav = {
+            let images: Vec<Retained<NSImage>> = [("chevron.left", "Previous highlight"), ("chevron.right", "Next highlight")]
+                .iter()
+                .filter_map(|(s, l)| NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(s), Some(&ns(l))))
+                .collect();
+            let control = unsafe {
+                objc2_app_kit::NSSegmentedControl::segmentedControlWithImages_trackingMode_target_action(
+                    &objc2_foundation::NSArray::from_retained_slice(&images),
+                    objc2_app_kit::NSSegmentSwitchTracking::Momentary,
+                    Some(target),
+                    Some(sel!(highlightNav:)),
+                    mtm,
+                )
+            };
+            control.setToolTip_forSegment(Some(&ns("Previous highlight (\u{2318}[)")), 0);
+            control.setToolTip_forSegment(Some(&ns("Next highlight (\u{2318}])")), 1);
+            control
+        };
+        let hl_nav_item = objc2_app_kit::NSToolbarItem::initWithItemIdentifier(objc2_app_kit::NSToolbarItem::alloc(mtm), &ns(HL_NAV_ITEM));
+        hl_nav_item.setLabel(&ns("Highlights"));
+        hl_nav_item.setView(Some(&hl_nav));
+        let hl_count = NSTextField::labelWithString(&ns(""), mtm);
+        hl_count.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(12.0, unsafe { objc2_app_kit::NSFontWeightRegular })));
+        hl_count.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        hl_count.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+        hl_count.setFrame(rect(0.0, 0.0, 96.0, 18.0));
+        let hl_count_item = objc2_app_kit::NSToolbarItem::initWithItemIdentifier(objc2_app_kit::NSToolbarItem::alloc(mtm), &ns(HL_COUNT_ITEM));
+        hl_count_item.setLabel(&ns("Highlight count"));
+        hl_count_item.setView(Some(&hl_count));
+        let hidden = objc2_foundation::NSUserDefaults::standardUserDefaults().boolForKey(&ns(HIDDEN_KEY));
+        self.ivars().state.borrow_mut().highlights_hidden = hidden;
+        let hl_toggle_item = objc2_app_kit::NSToolbarItem::initWithItemIdentifier(objc2_app_kit::NSToolbarItem::alloc(mtm), &ns(HL_TOGGLE_ITEM));
+        hl_toggle_item.setLabel(&ns("Show / hide highlights"));
+        unsafe {
+            hl_toggle_item.setTarget(Some(self));
+            hl_toggle_item.setAction(Some(sel!(toggleHighlights:)));
+        }
+        hl_toggle_item.setImage(highlights_icon(hidden).as_deref());
+        hl_toggle_item.setToolTip(Some(&ns(highlights_tooltip(hidden))));
+        window.setTitle(&ns("Boris"));
+        window.setContentViewController(Some(&split));
+        let toolbar = objc2_app_kit::NSToolbar::initWithIdentifier(objc2_app_kit::NSToolbar::alloc(mtm), &ns("BorisToolbar"));
+        toolbar.setDelegate(Some(ProtocolObject::from_ref(self)));
+        toolbar.setDisplayMode(objc2_app_kit::NSToolbarDisplayMode::IconOnly);
+        toolbar.setAllowsUserCustomization(false);
+        window.setMinSize(NSSize::new(900.0, 560.0));
+        window.center();
+        window.setFrameAutosaveName(&ns("BorisMain"));
+        window.makeKeyAndOrderFront(None);
+        app.activate();
+
+        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, status, reader, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
+        // The toolbar asks its delegate for items now, so attach it once
+        // the views (including the theme item) are in place.
+        window.setToolbar(Some(&toolbar));
+        window.setToolbarStyle(objc2_app_kit::NSWindowToolbarStyle::Unified);
+        // No title text in the toolbar: the sidebar toggle sits at the far
+        // left, above the sidebar (the window is still titled "Boris").
+        window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
+        self.apply_paper();
+        unsafe {
+            NSWorkspace::sharedWorkspace().notificationCenter().addObserver_selector_name_object(
+                self,
+                sel!(didWake:),
+                Some(objc2_app_kit::NSWorkspaceDidWakeNotification),
+                None,
+            );
+        }
+        unsafe {
+            let _ = objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.25,
+                self,
+                sel!(audioTick:),
+                None,
+                true,
+            );
+        }
+        unsafe {
+            objc2_foundation::NSDistributedNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                self,
+                sel!(systemThemeChanged:),
+                Some(&ns("AppleInterfaceThemeChangedNotification")),
+                None,
+            );
+        }
+        self.show_message("Your reading list", "Pick something from the list, or paste a link at the top left to save it.");
+        self.show_panel(&[], &[]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Sign-in
+    // -----------------------------------------------------------------------
+
+    fn sign_in(&self) {
+        // Development: browse any account read-only without a key.
+        self.schedule_dev_snapshots();
+        self.schedule_dev_cycle();
+        self.schedule_dev_theme_toggle();
+        self.schedule_dev_text_select();
+        self.schedule_dev_focus();
+        self.schedule_dev_play();
+        self.schedule_dev_jump();
+        if let Some(pk) = std::env::var("BORIS_READONLY_NPUB").ok().and_then(|n| boris_nostr::parse_public_key(&n)) {
+            self.set_status("Connecting (read-only)…");
+            // BORIS_DEV_SIGNIN_DELAY simulates the time a new user spends signing in.
+            let delay = std::env::var("BORIS_DEV_SIGNIN_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            spawn(async move {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                boris_nostr::log(|| "STAGE signed in".into());
+                load(Session::connect_readonly(pk, &data_dir()).await).await
+            });
+            return;
+        }
+        match keychain::load() {
+            Ok(Some(keys)) => self.start(keys),
+            Ok(None) => match prompt_for_key(mtm()) {
+                Some(keys) => {
+                    if let Err(e) = keychain::save(&keys) {
+                        alert(mtm(), "Couldn't save your key to the Keychain", &e.to_string());
+                    }
+                    self.start(keys);
+                }
+                None => NSApplication::sharedApplication(mtm()).terminate(None),
+            },
+            Err(e) => {
+                alert(mtm(), "Couldn't read your key from the Keychain", &e.to_string());
+                NSApplication::sharedApplication(mtm()).terminate(None);
+            }
+        }
+    }
+
+    /// Development: `BORIS_DEV_SNAPSHOT=/tmp/x` writes window PNGs at the
+    /// seconds listed in `BORIS_DEV_SNAPSHOT_AT` (default "6,14,24").
+    fn schedule_dev_snapshots(&self) {
+        let Ok(base) = std::env::var("BORIS_DEV_SNAPSHOT") else { return };
+        let at: Vec<f64> = std::env::var("BORIS_DEV_SNAPSHOT_AT")
+            .unwrap_or_else(|_| "6,14,24".into())
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect();
+        spawn(async move {
+            let start = std::time::Instant::now();
+            for (i, secs) in at.into_iter().enumerate() {
+                let wait = Duration::from_secs_f64(secs).saturating_sub(start.elapsed());
+                tokio::time::sleep(wait).await;
+                post(Msg::Snapshot(format!("{base}-{i}.png")));
+            }
+        });
+    }
+
+    /// Development: `BORIS_DEV_CYCLE=N` clicks through rows 0..N, one every
+    /// 400ms, starting `BORIS_DEV_CYCLE_AFTER` seconds after launch (default 3).
+    fn schedule_dev_cycle(&self) {
+        let Some(n) = std::env::var("BORIS_DEV_CYCLE").ok().and_then(|v| v.parse::<usize>().ok()) else { return };
+        let after = std::env::var("BORIS_DEV_CYCLE_AFTER").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3);
+        spawn(async move {
+            tokio::time::sleep(Duration::from_secs(after)).await;
+            for row in 0..n {
+                post(Msg::DevSelect(row));
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        });
+    }
+
+    /// Development: `BORIS_DEV_TEXT_SELECT=secs,location,length` selects reader text.
+    fn schedule_dev_text_select(&self) {
+        let Ok(spec) = std::env::var("BORIS_DEV_TEXT_SELECT") else { return };
+        let v: Vec<f64> = spec.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        if v.len() != 3 {
+            return;
+        }
+        spawn(async move {
+            tokio::time::sleep(Duration::from_secs_f64(v[0])).await;
+            post(Msg::DevSelectText(v[1] as usize, v[2] as usize));
+        });
+    }
+
+    /// Development: `BORIS_DEV_JUMP=secs,anchor-id` follows an in-document link.
+    fn schedule_dev_jump(&self) {
+        let Ok(spec) = std::env::var("BORIS_DEV_JUMP") else { return };
+        let Some((secs, id)) = spec.split_once(',') else { return };
+        let (Ok(secs), id) = (secs.parse::<f64>(), id.to_string()) else { return };
+        spawn(async move {
+            tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+            post(Msg::DevJump(id));
+        });
+    }
+
+    /// Development: `BORIS_DEV_PLAY_AUDIO=secs` presses play on the first player.
+    fn schedule_dev_play(&self) {
+        let Some(at) = std::env::var("BORIS_DEV_PLAY_AUDIO").ok().and_then(|v| v.parse::<f64>().ok()) else { return };
+        spawn(async move {
+            tokio::time::sleep(Duration::from_secs_f64(at)).await;
+            post(Msg::DevPlayAudio(0));
+        });
+    }
+
+    /// Development: `BORIS_DEV_FOCUS_HIGHLIGHT=secs,index` clicks a highlight in the column.
+    fn schedule_dev_focus(&self) {
+        let Ok(spec) = std::env::var("BORIS_DEV_FOCUS_HIGHLIGHT") else { return };
+        let v: Vec<f64> = spec.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        if v.len() != 2 {
+            return;
+        }
+        spawn(async move {
+            tokio::time::sleep(Duration::from_secs_f64(v[0])).await;
+            post(Msg::DevFocusHighlight(v[1] as usize));
+        });
+    }
+
+    /// Development: `BORIS_DEV_THEME_TOGGLE_AT=secs` flips the theme once.
+    fn schedule_dev_theme_toggle(&self) {
+        let Ok(spec) = std::env::var("BORIS_DEV_THEME_TOGGLE_AT") else { return };
+        let times: Vec<f64> = spec.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        spawn(async move {
+            let start = std::time::Instant::now();
+            for at in times {
+                tokio::time::sleep(Duration::from_secs_f64(at).saturating_sub(start.elapsed())).await;
+                post(Msg::DevToggleTheme);
+            }
+        });
+    }
+
+    fn start(&self, keys: Keys) {
+        self.set_status("Connecting to relays…");
+        spawn(async move { load(Session::connect(keys, &data_dir()).await).await });
+    }
+
+    fn sign_out(&self) {
+        let ok = confirm(mtm(), "Sign out of Boris?", "Your key will be removed from the Keychain. Boris will quit.", "Sign Out");
+        if ok {
+            if let Err(e) = keychain::forget() {
+                alert(mtm(), "Couldn't remove your key", &e.to_string());
+                return;
+            }
+            NSApplication::sharedApplication(mtm()).terminate(None);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Messages from background tasks
+    // -----------------------------------------------------------------------
+
+    fn handle(&self, msg: Msg) {
+        match msg {
+            Msg::Connected(session, library, feed) => {
+                let npub = session.npub();
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.session = Some(session);
+                    state.library = Some(library);
+                    state.feed = Some(feed);
+                }
+                self.set_status(&format!("{}…{} · loading list", &npub[..12.min(npub.len())], &npub[npub.len().saturating_sub(4)..]));
+            }
+            Msg::Profile(name) => {
+                let n = self.ivars().state.borrow().items.len();
+                if n > 0 {
+                    self.set_status(&format!("{name} · {n} to read"));
+                }
+                self.ui(|ui| ui.window.setSubtitle(&ns(&name)));
+            }
+            Msg::List(Ok(items)) if items.is_empty() && !self.ivars().state.borrow().items.is_empty() => {
+                self.set_status("Relays returned nothing — showing your saved list");
+            }
+            Msg::List(Ok(items)) => {
+                let n = items.len();
+                let selected = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.items = items;
+                    state.rebuild_view();
+                    let key = state.current.as_ref().map(|c| c.item.key());
+                    key.and_then(|k| state.row_of(&k))
+                };
+                self.ui(|ui| {
+                    ui.table.reloadData();
+                    match selected {
+                        Some(row) => ui.table.selectRowIndexes_byExtendingSelection(&objc2_foundation::NSIndexSet::indexSetWithIndex(row), false),
+                        None => unsafe { ui.table.deselectAll(None) },
+                    }
+                });
+                self.set_status(&format!("{n} to read"));
+                self.update_filter_tooltips();
+                self.ensure_something_shown();
+                if let Some(row) = std::env::var("BORIS_DEV_SELECT").ok().and_then(|r| r.parse::<usize>().ok()) {
+                    self.ui(|ui| ui.table.selectRowIndexes_byExtendingSelection(&objc2_foundation::NSIndexSet::indexSetWithIndex(row), false));
+                }
+            }
+            Msg::List(Err(e)) => self.set_status(&format!("Couldn't load your list: {e}")),
+            Msg::Document { gen, result } => self.on_document(gen, result),
+            Msg::HighlightPublished { gen, pending, result } => self.on_highlight_published(gen, pending, result),
+            Msg::Highlights { gen, list } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.gen != gen {
+                        return;
+                    }
+                    if let Some(cur) = state.current.as_mut() {
+                        // Keep highlights still being published (not in the list yet).
+                        let mut list = list;
+                        if let Some(old) = &cur.highlights {
+                            list.extend(old.iter().filter(|h| h.event_id.starts_with("pending-")).cloned());
+                        }
+                        cur.highlights = Some(list);
+                    }
+                }
+                self.apply_highlights();
+            }
+            Msg::Image { gen, index, bytes } => self.on_image(gen, index, bytes),
+            Msg::Saved(Ok(item)) => {
+                let key = item.key();
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.items.retain(|i| i.key() != key);
+                    let category = item.category();
+                    state.items.insert(0, item);
+                    if state.filter.is_some_and(|f| f != category) {
+                        state.filter = None;
+                    }
+                    state.rebuild_view();
+                }
+                self.ui(|ui| {
+                    ui.field.setStringValue(&ns(""));
+                    ui.table.reloadData();
+                    ui.table.scrollRowToVisible(0);
+                    ui.table.selectRowIndexes_byExtendingSelection(&objc2_foundation::NSIndexSet::indexSetWithIndex(0), false);
+                });
+                self.set_status("Saved to your reading list");
+            }
+            Msg::Saved(Err(e)) => {
+                self.set_status("Not saved");
+                alert(mtm(), "Couldn't save the link", &e);
+            }
+            Msg::Deleted(Ok(key)) => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.items.retain(|i| i.key() != key);
+                    state.rebuild_view();
+                }
+                self.ui(|ui| ui.table.reloadData());
+                self.set_status("Removed from your reading list");
+            }
+            Msg::Deleted(Err(e)) => alert(mtm(), "Couldn't remove the bookmark", &e),
+            Msg::Snapshot(path) => self.snapshot(&path),
+            Msg::Status(text) => self.set_status(&text),
+            Msg::Fade { gen, token, strength } => self.on_fade(gen, token, strength),
+            Msg::Refresh => self.refresh(),
+            Msg::RelayReport(report) => show_relay_report(mtm(), &report),
+            Msg::DevToggleTheme => self.set_dark(!is_dark(mtm())),
+            Msg::DevFocusHighlight(i) => self.reveal_highlight(i),
+            Msg::DevPlayAudio(i) => self.toggle_audio(i),
+            Msg::DevJump(id) => self.jump_to_anchor(&id),
+            Msg::DevSelectText(loc, len) => {
+                self.ui(|ui| {
+                    ui.window.makeFirstResponder(Some(&ui.reader));
+                    ui.reader.setSelectedRange(NSRange::new(loc, len));
+                });
+            }
+            Msg::Titles(resolved) => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let by_key: std::collections::HashMap<String, &ReadingItem> =
+                        resolved.iter().filter(|i| i.title.is_some()).map(|i| (i.key(), i)).collect();
+                    for item in state.items.iter_mut() {
+                        if let Some(r) = by_key.get(&item.key()) {
+                            if item.title.is_none() {
+                                item.title = r.title.clone();
+                                item.description = r.description.clone();
+                            }
+                            if r.author.is_some() {
+                                item.author = r.author.clone();
+                            }
+                            if r.event_kind.is_some() {
+                                item.event_kind = r.event_kind;
+                            }
+                        }
+                    }
+                    state.rebuild_view();
+                }
+                self.ui(|ui| ui.table.reloadData());
+            }
+            Msg::DevSelect(row) => {
+                self.ui(|ui| ui.table.selectRowIndexes_byExtendingSelection(&objc2_foundation::NSIndexSet::indexSetWithIndex(row), false));
+            }
+        }
+    }
+
+    /// Shows only items of `filter` (`None` = all). The reader keeps whatever
+    /// is open; it stays selected if it's in the filtered list.
+    fn set_filter(&self, filter: Option<boris_core::events::Category>) {
+        let row = {
+            let mut state = self.ivars().state.borrow_mut();
+            state.filter = filter;
+            state.rebuild_view();
+            let key = state.current.as_ref().map(|c| c.item.key());
+            key.and_then(|k| state.row_of(&k))
+        };
+        let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+        unsafe { defaults.setObject_forKey(Some(&ns(filter.map(|f| f.key()).unwrap_or("all"))), &ns(FILTER_KEY)) };
+        self.ui(|ui| {
+            ui.filter_control.setSelectedSegment(filter_segment(filter));
+            ui.table.reloadData();
+            match row {
+                Some(r) => {
+                    ui.table.selectRowIndexes_byExtendingSelection(&objc2_foundation::NSIndexSet::indexSetWithIndex(r), false);
+                    ui.table.scrollRowToVisible(r as NSInteger);
+                }
+                None => unsafe { ui.table.deselectAll(None) },
+            }
+        });
+        self.update_filter_tooltips();
+    }
+
+    /// Segment tooltips with counts, e.g. "Notes (64)".
+    fn update_filter_tooltips(&self) {
+        let counts: Vec<(Option<boris_core::events::Category>, usize)> = {
+            let state = self.ivars().state.borrow();
+            let mut v = vec![(None, state.items.len())];
+            for c in boris_core::events::Category::ALL {
+                v.push((Some(c), state.items.iter().filter(|i| i.category() == c).count()));
+            }
+            v
+        };
+        self.ui(|ui| {
+            for (cat, n) in counts {
+                let label = cat.map(|c| c.label()).unwrap_or("All");
+                ui.filter_control.setToolTip_forSegment(Some(&ns(&format!("{label} ({n})"))), filter_segment(cat));
+            }
+        });
+    }
+
+    /// Never leave the reader empty: reopen the last item read (or the
+    /// newest). With nothing to read, make sure the sidebar is visible.
+    fn ensure_something_shown(&self) {
+        let (has_current, items) = {
+            let state = self.ivars().state.borrow();
+            (state.current.is_some(), state.view.iter().map(|&n| state.items[n].key()).collect::<Vec<_>>())
+        };
+        if has_current {
+            return;
+        }
+        if items.is_empty() {
+            self.ui(|ui| {
+                if ui.sidebar_item.isCollapsed() {
+                    ui.sidebar_item.setCollapsed(false);
+                }
+            });
+            return;
+        }
+        let last = objc2_foundation::NSUserDefaults::standardUserDefaults().stringForKey(&ns(LAST_ITEM_KEY)).map(|s| s.to_string());
+        let row = last.and_then(|k| items.iter().position(|i| *i == k)).unwrap_or(0);
+        self.ui(|ui| {
+            ui.table.selectRowIndexes_byExtendingSelection(&objc2_foundation::NSIndexSet::indexSetWithIndex(row), false);
+            ui.table.scrollRowToVisible(row as NSInteger);
+        });
+    }
+
+    fn snapshot(&self, path: &str) {
+        self.ui(|ui| {
+            // The frame view (content's superview) includes the toolbar.
+            let Some(content) = ui.window.contentView() else { return };
+            let view = unsafe { content.superview() }.unwrap_or(content);
+            let bounds = view.bounds();
+            let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(bounds) else { return };
+            view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+            let data = unsafe {
+                rep.representationUsingType_properties(objc2_app_kit::NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new())
+            };
+            if let Some(data) = data {
+                let _ = std::fs::write(path, data.to_vec());
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Reading
+    // -----------------------------------------------------------------------
+
+    fn open_item(&self, row: usize) {
+        if self.ivars().state.borrow().at(row).is_some_and(|i| self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.item.key() == i.key())) {
+            return;
+        }
+        // The previous item's players belong to its text: remove them first.
+        self.clear_audio_cards();
+        let (item, gen, session, library) = {
+            let mut state = self.ivars().state.borrow_mut();
+            let Some(item) = state.at(row).cloned() else { return };
+            if state.current.as_ref().is_some_and(|c| c.item.key() == item.key()) {
+                return;
+            }
+            state.gen += 1;
+            state.current = Some(Current { item: item.clone(), doc: None, rendered: None, highlights: None, anchors: vec![], highlight_target: None, source_author: None, focused: None, focus_strength: 0.0, fade_token: 0, audio_cards: vec![] });
+            (item, state.gen, state.session.clone(), state.library.clone())
+        };
+        let (Some(session), Some(library)) = (session, library) else {
+            self.show_message(&item.display_title(), "Connecting…");
+            return;
+        };
+        unsafe {
+            objc2_foundation::NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&ns(&item.key())), &ns(LAST_ITEM_KEY));
+        }
+        let opened = std::time::Instant::now();
+        // Prepared: render straight from disk, no network.
+        if let Some(prepared) = library.cached(&item) {
+            if let Some(cur) = self.ivars().state.borrow_mut().current.as_mut() {
+                cur.doc = Some(prepared.doc);
+                cur.highlight_target = Some(prepared.highlight_target.clone());
+                cur.source_author = prepared.source_author.clone();
+            }
+            self.show_panel(&[], &[]);
+            self.rerender(true);
+            boris_nostr::log(|| format!("STAGE open (prepared) {}: {:.1}ms", item.key().chars().take(40).collect::<String>(), opened.elapsed().as_secs_f64() * 1000.0));
+            spawn(load_highlights(session, prepared.highlight_target, gen));
+            return;
+        }
+        self.show_message(&item.display_title(), "Loading…");
+        self.show_panel(&[], &[]);
+        spawn(async move {
+            let result = library.prepare(&item).await;
+            boris_nostr::log(|| format!("STAGE open (fetched) {}: {:.3}s ({})", item.key().chars().take(40).collect::<String>(), opened.elapsed().as_secs_f64(), if result.is_ok() { "ok" } else { "error" }));
+            match result {
+                Ok(prepared) => {
+                    let target = prepared.highlight_target.clone();
+                    post(Msg::Document { gen, result: Ok(prepared) });
+                    load_highlights(session, target, gen).await;
+                }
+                Err(e) => post(Msg::Document { gen, result: Err(e) }),
+            }
+        });
+    }
+
+    fn on_document(&self, gen: u64, result: Result<crate::library::Prepared, String>) {
+        let doc = {
+            let state = self.ivars().state.borrow();
+            if state.gen != gen {
+                return;
+            }
+            match result {
+                Ok(doc) => doc,
+                Err(e) => {
+                    let title = state.current.as_ref().map(|c| c.item.display_title()).unwrap_or_default();
+                    drop(state);
+                    self.show_message(&title, &format!("{e}\n\nUse File → Open Original (⇧⌘O) to read it in your browser."));
+                    return;
+                }
+            }
+        };
+        if let Some(cur) = self.ivars().state.borrow_mut().current.as_mut() {
+            cur.highlight_target = Some(doc.highlight_target);
+            cur.source_author = doc.source_author;
+            cur.doc = Some(doc.doc);
+        }
+        self.rerender(true);
+    }
+
+    /// Renders the current document (e.g. after load or zoom) and starts image loads.
+    fn rerender(&self, scroll_top: bool) {
+        let mtm = mtm();
+        let (rendered, gen) = {
+            let state = self.ivars().state.borrow();
+            let Some(doc) = state.current.as_ref().and_then(|c| c.doc.as_ref()) else { return };
+            (render::render(mtm, doc, state.scale), state.gen)
+        };
+        self.ui(|ui| {
+            if let Some(storage) = unsafe { ui.reader.textStorage() } {
+                storage.setAttributedString(&rendered.string);
+            }
+            if scroll_top {
+                ui.reader.scrollRangeToVisible(NSRange::new(0, 0));
+            }
+        });
+        let library = self.ivars().state.borrow().library.clone();
+        let images = rendered.images.clone();
+        let audios = rendered.audios.clone();
+        if let Some(cur) = self.ivars().state.borrow_mut().current.as_mut() {
+            cur.rendered = Some(rendered);
+        }
+        for (index, src) in images {
+            let Some(lib) = library.clone() else { continue };
+            // Cached images go in during this same pass, so nothing pops in later.
+            if let Some(bytes) = lib.cached_image(&src) {
+                self.on_image(gen, index, bytes);
+                continue;
+            }
+            spawn(async move {
+                if let Some(bytes) = lib.image(&src).await {
+                    post(Msg::Image { gen, index, bytes });
+                }
+            });
+        }
+        self.apply_highlights();
+        self.center_column();
+        self.make_audio_cards(&audios);
+    }
+
+    fn clear_audio_cards(&self) {
+        let cards = self.ivars().state.borrow_mut().current.as_mut().map(|c| std::mem::take(&mut c.audio_cards)).unwrap_or_default();
+        for c in cards {
+            c.card.removeFromSuperview();
+        }
+        // Safety net: player cards are the reader's only NSBox subviews, so
+        // sweep any that were orphaned (they must never outlive their text).
+        self.ui(|ui| {
+            for view in ui.reader.subviews().iter() {
+                if view.downcast_ref::<objc2_app_kit::NSBox>().is_some() {
+                    view.removeFromSuperview();
+                }
+            }
+        });
+    }
+
+    /// Creates the inline players for a freshly rendered document.
+    fn make_audio_cards(&self, audios: &[(usize, String)]) {
+        self.clear_audio_cards();
+        if audios.is_empty() {
+            return;
+        }
+        let mtm = mtm();
+        let Some(reader) = self.ui(|ui| ui.reader.clone()) else { return };
+        let target: &AnyObject = self;
+        let (w, h) = render::AUDIO_CARD;
+        let mut cards = Vec::new();
+        for (i, (index, src)) in audios.iter().enumerate() {
+            let card = objc2_app_kit::NSBox::new(mtm);
+            card.setBoxType(objc2_app_kit::NSBoxType::Custom);
+            card.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+            card.setCornerRadius(12.0);
+            card.setBorderWidth(1.0);
+            card.setBorderColor(&NSColor::separatorColor());
+            card.setFillColor(&NSColor::quaternarySystemFillColor());
+            card.setContentViewMargins(NSSize::new(0.0, 0.0));
+            card.setFrame(rect(0.0, 0.0, w, h));
+            let Some(content) = card.contentView() else { continue };
+
+            let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("play.circle.fill"), Some(&ns("Play")));
+            let button = match icon {
+                Some(img) => unsafe { objc2_app_kit::NSButton::buttonWithImage_target_action(&img, Some(target), Some(sel!(audioToggle:)), mtm) },
+                None => unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("Play"), Some(target), Some(sel!(audioToggle:)), mtm) },
+            };
+            button.setBordered(false);
+            button.setImageScaling(objc2_app_kit::NSImageScaling::ScaleProportionallyUpOrDown);
+            button.setFrame(rect(12.0, (h - 34.0) / 2.0, 34.0, 34.0));
+            button.setTag(i as NSInteger);
+            button.setToolTip(Some(&ns("Play / pause (\u{2325}\u{2318}P)")));
+            content.addSubview(&button);
+
+            let host = src.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("").trim_start_matches("www.");
+            let label = NSTextField::labelWithString(&ns(&format!("Listen \u{00B7} {host}")), mtm);
+            label.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe { objc2_app_kit::NSFontWeightSemibold })));
+            label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            label.setFrame(rect(56.0, h - 25.0, w - 150.0, 16.0));
+            label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+            content.addSubview(&label);
+
+            let slider = unsafe { objc2_app_kit::NSSlider::sliderWithValue_minValue_maxValue_target_action(0.0, 0.0, 1.0, Some(target), Some(sel!(audioSeek:)), mtm) };
+            slider.setControlSize(objc2_app_kit::NSControlSize::Small);
+            slider.setFrame(rect(56.0, 9.0, w - 56.0 - 96.0, 20.0));
+            slider.setTag(i as NSInteger);
+            slider.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+            content.addSubview(&slider);
+
+            let time = NSTextField::labelWithString(&ns(""), mtm);
+            time.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(11.0, unsafe { objc2_app_kit::NSFontWeightRegular })));
+            time.setTextColor(Some(&NSColor::tertiaryLabelColor()));
+            time.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+            time.setFrame(rect(w - 96.0, 11.0, 84.0, 16.0));
+            time.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+            content.addSubview(&time);
+
+            reader.addSubview(&card);
+            cards.push(AudioCard { index: *index, src: src.clone(), card, button, slider, time });
+        }
+        if let Some(cur) = self.ivars().state.borrow_mut().current.as_mut() {
+            cur.audio_cards = cards;
+        }
+        self.layout_audio_cards();
+        self.update_audio_cards();
+    }
+
+    /// Puts each player card exactly over its placeholder in the text.
+    fn layout_audio_cards(&self) {
+        let positions: Vec<(Retained<objc2_app_kit::NSBox>, usize)> = self
+            .ivars()
+            .state
+            .borrow()
+            .current
+            .as_ref()
+            .map(|c| c.audio_cards.iter().map(|a| (a.card.clone(), a.index)).collect())
+            .unwrap_or_default();
+        if positions.is_empty() {
+            return;
+        }
+        self.ui(|ui| {
+            let (Some(lm), Some(tc)) = (unsafe { ui.reader.layoutManager() }, unsafe { ui.reader.textContainer() }) else { return };
+            let origin = ui.reader.textContainerOrigin();
+            let padding = tc.lineFragmentPadding();
+            let width = (tc.size().width - 2.0 * padding).min(render::AUDIO_CARD.0).max(200.0);
+            for (card, index) in positions {
+                let glyphs = unsafe { lm.glyphRangeForCharacterRange_actualCharacterRange(NSRange::new(index, 1), std::ptr::null_mut()) };
+                let r = lm.boundingRectForGlyphRange_inTextContainer(glyphs, &tc);
+                let h = render::AUDIO_CARD.1;
+                // Flipped view: aligned with the text column, bottom-aligned with the placeholder.
+                let x = origin.x + padding;
+                let y = r.origin.y + origin.y + (r.size.height - h).max(0.0);
+                card.setFrame(rect(x, y, width, h));
+            }
+        });
+    }
+
+    /// Reflects playback state in the cards (called 4× a second).
+    fn update_audio_cards(&self) {
+        let cards: Vec<(String, Retained<objc2_app_kit::NSButton>, Retained<objc2_app_kit::NSSlider>, Retained<NSTextField>)> = self
+            .ivars()
+            .state
+            .borrow()
+            .current
+            .as_ref()
+            .map(|c| c.audio_cards.iter().map(|a| (a.src.clone(), a.button.clone(), a.slider.clone(), a.time.clone())).collect())
+            .unwrap_or_default();
+        if cards.is_empty() {
+            return;
+        }
+        let st = crate::audio::status();
+        for (src, button, slider, time) in cards {
+            let active = st.src.as_deref() == Some(src.as_str());
+            let playing = active && st.playing;
+            let symbol = if playing { "pause.circle.fill" } else { "play.circle.fill" };
+            button.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), Some(&ns(if playing { "Pause" } else { "Play" }))).as_deref());
+            let text = if !active {
+                String::new()
+            } else if let Some(e) = &st.error {
+                e.clone()
+            } else if st.loading {
+                "Loading\u{2026}".into()
+            } else {
+                match st.duration {
+                    Some(d) => {
+                        if playing {
+                            slider.setDoubleValue(st.position.as_secs_f64() / d.as_secs_f64().max(1.0));
+                        }
+                        format!("{} / {}", crate::audio::format_time(st.position), crate::audio::format_time(d))
+                    }
+                    None => crate::audio::format_time(st.position),
+                }
+            };
+            time.setStringValue(&ns(&text));
+            slider.setEnabled(active && st.duration.is_some() && st.error.is_none());
+        }
+    }
+
+    /// Plays/pauses the `i`th audio of the open item (downloading it first).
+    fn toggle_audio(&self, i: usize) {
+        let (src, http) = {
+            let state = self.ivars().state.borrow();
+            let src = state.current.as_ref().and_then(|c| c.audio_cards.get(i).map(|a| a.src.clone()));
+            (src, state.reader.http().clone())
+        };
+        if let Some(src) = src {
+            crate::audio::toggle(&src, http, library_dir().join("audio"), runtime());
+            self.update_audio_cards();
+        }
+    }
+
+    fn on_image(&self, gen: u64, index: usize, bytes: Vec<u8>) {
+        if self.ivars().state.borrow().gen != gen {
+            return;
+        }
+        let data = NSData::with_bytes(&bytes);
+        let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else { return };
+        let natural = image.size();
+        if natural.width < 2.0 || natural.height < 2.0 {
+            return;
+        }
+        let max_w = COLUMN_WIDTH.min(self.column_width());
+        let w = natural.width.min(max_w);
+        let size = NSSize::new(w, natural.height * w / natural.width);
+        self.ui(|ui| {
+            if let Some(storage) = unsafe { ui.reader.textStorage() } {
+                if index < storage.length() {
+                    render::set_attachment(&storage, index, &image, size);
+                }
+            }
+        });
+    }
+
+    fn apply_highlights(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        let me = state.session.as_ref().map(|s| s.public_key().to_hex());
+        let Some(cur) = state.current.as_mut() else { return };
+        let (Some(rendered), Some(highlights)) = (cur.rendered.as_ref(), cur.highlights.as_ref()) else { return };
+        let anchors: Vec<Option<NSRange>> = highlights
+            .iter()
+            .map(|h| {
+                find_quote(&rendered.layout.text, &h.text, h.context.as_deref()).map(|r| {
+                    let u = rendered.layout.utf16_range(r);
+                    NSRange::new(rendered.header_utf16 + u.start, u.end - u.start)
+                })
+            })
+            .collect();
+        let highlights = highlights.clone();
+        let focused = cur.focused.clone();
+        let strength = cur.focus_strength;
+        cur.anchors = anchors.clone();
+        let visible = !state.highlights_hidden;
+        drop(state);
+        self.ui(|ui| {
+            if let Some(storage) = unsafe { ui.reader.textStorage() } {
+                // Soft ones first, the focused one last so it wins where they overlap.
+                let mut order: Vec<usize> = (0..highlights.len()).collect();
+                order.sort_by_key(|&i| focused.as_deref() == Some(highlights[i].event_id.as_str()));
+                for i in order {
+                    let (h, range) = (&highlights[i], anchors[i]);
+                    if let Some(r) = range {
+                        if r.location + r.length <= storage.length() {
+                            let s = if focused.as_deref() == Some(h.event_id.as_str()) { strength } else { 0.0 };
+                            render::apply_highlight(&storage, r, me.as_deref() == Some(h.pubkey.as_str()), s, visible);
+                        }
+                    }
+                }
+            }
+        });
+        self.show_panel(&highlights, &anchors);
+    }
+
+    /// The selected reader text as a highlight: (text, context). `None` if
+    /// nothing highlightable is selected (or the item can't take highlights).
+    fn selection_to_highlight(&self) -> Option<(String, Option<String>)> {
+        let sel = self.ui(|ui| ui.reader.selectedRange())?;
+        if sel.length == 0 {
+            return None;
+        }
+        let state = self.ivars().state.borrow();
+        let cur = state.current.as_ref()?;
+        cur.highlight_target.as_ref()?;
+        let r = cur.rendered.as_ref()?;
+        let end_u = (sel.location + sel.length).checked_sub(r.header_utf16)?;
+        let start_u = sel.location.saturating_sub(r.header_utf16);
+        if end_u <= start_u {
+            return None;
+        }
+        let (s, e) = (r.layout.byte_offset(start_u), r.layout.byte_offset(end_u));
+        let text: String = r.layout.text[s..e]
+            .chars()
+            .filter(|c| *c != boris_core::document::ATTACHMENT_CHAR && *c != boris_core::document::ANCHOR_CHAR)
+            .map(|c| if c == '\u{2028}' { '\n' } else { c })
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if text.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+            return None;
+        }
+        let block = r.layout.blocks.iter().find(|b| b.range.start <= s && s <= b.range.end)?;
+        let paragraph = &r.layout.text[block.range.clone()];
+        let rel = (s - block.range.start)..(e.min(block.range.end) - block.range.start);
+        let context = boris_core::anchor::context_around(paragraph, rel).map(|c| c.replace(boris_core::document::ANCHOR_CHAR, ""));
+        Some((text, context))
+    }
+
+    /// Shows the floating Highlight button above the selection's first line.
+    fn update_highlight_button(&self) {
+        let show = self.selection_to_highlight().is_some();
+        self.ui(|ui| {
+            let button = &ui.highlight_button;
+            if !show {
+                button.setHidden(true);
+                return;
+            }
+            let (Some(lm), Some(tc)) = (unsafe { ui.reader.layoutManager() }, unsafe { ui.reader.textContainer() }) else { return };
+            let sel = ui.reader.selectedRange();
+            let first = NSRange::new(sel.location, 1);
+            let glyphs = unsafe { lm.glyphRangeForCharacterRange_actualCharacterRange(first, std::ptr::null_mut()) };
+            let rect = lm.boundingRectForGlyphRange_inTextContainer(glyphs, &tc);
+            let origin = ui.reader.textContainerOrigin();
+            let size = button.frame().size;
+            let x = (rect.origin.x + origin.x).max(4.0);
+            // The text view is flipped (y grows downward): place above the line, else below.
+            let mut y = rect.origin.y + origin.y - size.height - 6.0;
+            if y < 0.0 {
+                y = rect.origin.y + origin.y + rect.size.height + 6.0;
+            }
+            button.setFrameOrigin(NSPoint::new(x, y));
+            button.setHidden(false);
+        });
+    }
+
+    /// Publishes the selection as a highlight (kind 9802). Shown immediately;
+    /// removed again if no relay accepts it.
+    fn create_highlight(&self, ask_comment: bool) {
+        let Some((text, context)) = self.selection_to_highlight() else { return };
+        let (session, target, author, gen) = {
+            let state = self.ivars().state.borrow();
+            let Some(cur) = state.current.as_ref() else { return };
+            let Some(target) = cur.highlight_target.clone() else { return };
+            (state.session.clone(), target, cur.source_author.clone(), state.gen)
+        };
+        let Some(session) = session else { return };
+        if !session.can_sign() {
+            alert(mtm(), "Sign in to highlight", "This session is read-only. Sign in with your key to publish highlights.");
+            return;
+        }
+        let comment = if ask_comment {
+            match prompt_comment(mtm(), &text) {
+                Some(c) => Some(c),
+                None => return,
+            }
+        } else {
+            None
+        };
+        let now = boris_nostr::now();
+        let template = boris_core::events::highlight_template(&text, &target, author.as_deref(), context.as_deref(), comment.as_deref(), now);
+        let pending = format!("pending-{now}-{}", text.len());
+        let placeholder = Highlight {
+            event_id: pending.clone(),
+            pubkey: session.public_key().to_hex(),
+            created_at: now,
+            text,
+            context,
+            comment,
+            source: match &target {
+                ItemTarget::Web { url } => boris_core::events::HighlightSource::Url(url.clone()),
+                ItemTarget::Article { coordinate } => boris_core::events::HighlightSource::Address(coordinate.clone()),
+                ItemTarget::Event { id } => boris_core::events::HighlightSource::Event(id.clone()),
+            },
+            authors: author.into_iter().collect(),
+        };
+        if let Some(cur) = self.ivars().state.borrow_mut().current.as_mut() {
+            cur.highlights.get_or_insert_with(Vec::new).push(placeholder);
+            cur.focused = Some(pending.clone());
+        }
+        self.start_focus_fade();
+        self.ui(|ui| {
+            let end = ui.reader.selectedRange();
+            ui.reader.setSelectedRange(NSRange::new(end.location + end.length, 0));
+            ui.highlight_button.setHidden(true);
+        });
+        self.set_status("Publishing highlight\u{2026}");
+        spawn(async move {
+            let result = session.publish_highlight(template).await.map_err(|e| e.to_string());
+            post(Msg::HighlightPublished { gen, pending, result });
+        });
+    }
+
+    fn on_highlight_published(&self, gen: u64, pending: String, result: Result<Highlight, String>) {
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            if state.gen == gen {
+                if let Some(cur) = state.current.as_mut() {
+                    if let Some(list) = cur.highlights.as_mut() {
+                        match &result {
+                            // Swap the placeholder for the published event.
+                            Ok(h) => {
+                                if let Some(p) = list.iter_mut().find(|x| x.event_id == pending) {
+                                    *p = h.clone();
+                                }
+                            }
+                            Err(_) => list.retain(|x| x.event_id != pending),
+                        }
+                    }
+                    if cur.focused.as_deref() == Some(pending.as_str()) {
+                        cur.focused = result.as_ref().ok().map(|h| h.event_id.clone());
+                    }
+                }
+            }
+        }
+        match result {
+            Ok(_) => {
+                self.set_status("Highlight published");
+                self.apply_highlights();
+            }
+            Err(e) => {
+                self.set_status("Highlight not published");
+                // Redraw without the placeholder's colour.
+                if self.ivars().state.borrow().gen == gen {
+                    self.rerender(false);
+                }
+                alert(mtm(), "Couldn't publish the highlight", &e);
+            }
+        }
+    }
+
+    /// Highlights that are placed in the text, in reading order (indices into
+    /// the current highlight list).
+    fn ordered_highlights(&self) -> Vec<usize> {
+        let state = self.ivars().state.borrow();
+        let Some(cur) = state.current.as_ref() else { return Vec::new() };
+        let mut order: Vec<(usize, usize)> = cur.anchors.iter().enumerate().filter_map(|(i, a)| a.map(|r| (r.location, i))).collect();
+        order.sort();
+        order.into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// Next/previous highlight in reading order (wrapping), like Find's ‹ ›.
+    /// With nothing focused, starts from the first (or last).
+    fn step_highlight(&self, delta: isize) {
+        let order = self.ordered_highlights();
+        if order.is_empty() {
+            return;
+        }
+        let focused_pos = {
+            let state = self.ivars().state.borrow();
+            let cur = state.current.as_ref();
+            let focused = cur.and_then(|c| c.focused.clone());
+            focused.and_then(|id| {
+                let hs = cur?.highlights.as_ref()?;
+                order.iter().position(|&i| hs.get(i).is_some_and(|h| h.event_id == id))
+            })
+        };
+        let n = order.len() as isize;
+        let next = match focused_pos {
+            Some(p) => (p as isize + delta).rem_euclid(n),
+            None if delta >= 0 => 0,
+            None => n - 1,
+        };
+        self.reveal_highlight(order[next as usize]);
+    }
+
+    /// "3 of 7" while one is focused; "7 highlights" otherwise.
+    fn update_highlight_count(&self) {
+        let order = self.ordered_highlights();
+        let focused_pos = {
+            let state = self.ivars().state.borrow();
+            let cur = state.current.as_ref();
+            cur.and_then(|c| c.focused.clone()).and_then(|id| {
+                let hs = cur?.highlights.as_ref()?;
+                order.iter().position(|&i| hs.get(i).is_some_and(|h| h.event_id == id))
+            })
+        };
+        let text = match (order.len(), focused_pos) {
+            (0, _) => String::new(),
+            (n, Some(p)) => format!("{} of {n}", p + 1),
+            (1, None) => "1 highlight".into(),
+            (n, None) => format!("{n} highlights"),
+        };
+        let enabled = !order.is_empty();
+        self.ui(|ui| {
+            ui.hl_count.setStringValue(&ns(&text));
+            ui.hl_nav.setEnabled(enabled);
+        });
+    }
+
+    /// Show all highlights tinted, or none (cycling still reveals one at a time).
+    fn toggle_highlights(&self) {
+        let hidden = {
+            let mut state = self.ivars().state.borrow_mut();
+            state.highlights_hidden = !state.highlights_hidden;
+            state.highlights_hidden
+        };
+        let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+        defaults.setBool_forKey(hidden, &ns(HIDDEN_KEY));
+        self.ui(|ui| {
+            ui.hl_toggle_item.setImage(highlights_icon(hidden).as_deref());
+            ui.hl_toggle_item.setToolTip(Some(&ns(highlights_tooltip(hidden))));
+        });
+        self.apply_highlights();
+        self.set_status(if hidden { "Highlights hidden" } else { "Highlights shown" });
+    }
+
+    /// Scrolls to an in-document target (e.g. a footnote) and flashes its line.
+    fn jump_to_anchor(&self, id: &str) {
+        let target = {
+            let state = self.ivars().state.borrow();
+            let Some(r) = state.current.as_ref().and_then(|c| c.rendered.as_ref()) else { return };
+            let Some(at) = r.layout.anchor_offset(id) else { return };
+            // Flash the start of the target's paragraph (up to its first line or so).
+            let block_end = r.layout.blocks.iter().find(|b| b.range.start <= at && at <= b.range.end).map(|b| b.range.end).unwrap_or(at);
+            let end = r.layout.text[at..block_end].char_indices().nth(80).map(|(i, _)| at + i).unwrap_or(block_end);
+            let u = r.layout.utf16_range(at..end);
+            NSRange::new(r.header_utf16 + u.start, u.end - u.start)
+        };
+        self.ui(|ui| {
+            // Scroll a little past the target so it isn't pinned to the edge.
+            ui.reader.scrollRangeToVisible(NSRange::new(target.location, target.length.max(1)));
+            ui.reader.showFindIndicatorForRange(target);
+        });
+    }
+
+    /// Shows the focused highlight at full strength for [`FOCUS_HOLD`], then
+    /// fades it back to soft over [`FOCUS_FADE`].
+    fn start_focus_fade(&self) {
+        let (gen, token) = {
+            let mut state = self.ivars().state.borrow_mut();
+            let gen = state.gen;
+            let Some(cur) = state.current.as_mut() else { return };
+            cur.focus_strength = 1.0;
+            cur.fade_token += 1;
+            (gen, cur.fade_token)
+        };
+        self.apply_highlights();
+        spawn(async move {
+            tokio::time::sleep(FOCUS_HOLD).await;
+            let steps = (FOCUS_FADE.as_millis() / FADE_STEP.as_millis()).max(1) as u32;
+            for step in 1..=steps {
+                tokio::time::sleep(FADE_STEP).await;
+                let t = step as f64 / steps as f64;
+                // Ease-out: quick at first, gentle at the end.
+                let strength = (1.0 - t).powi(2);
+                post(Msg::Fade { gen, token, strength });
+            }
+        });
+    }
+
+    fn on_fade(&self, gen: u64, token: u64, strength: f64) {
+        let target = {
+            let mut state = self.ivars().state.borrow_mut();
+            if state.gen != gen {
+                return;
+            }
+            let visible = !state.highlights_hidden;
+            let me = state.session.as_ref().map(|s| s.public_key().to_hex());
+            let Some(cur) = state.current.as_mut() else { return };
+            if cur.fade_token != token {
+                return;
+            }
+            cur.focus_strength = strength;
+            let Some(id) = cur.focused.clone() else { return };
+            let found = cur.highlights.as_ref().and_then(|hs| hs.iter().position(|h| h.event_id == id));
+            let Some(i) = found else { return };
+            let mine = cur.highlights.as_ref().is_some_and(|hs| me.as_deref() == Some(hs[i].pubkey.as_str()));
+            let range = cur.anchors.get(i).copied().flatten();
+            if strength <= 0.0 {
+                cur.focused = None; // done: the column's quote returns to normal too
+            }
+            range.map(|r| (r, mine, visible))
+        };
+        if strength <= 0.0 {
+            self.apply_highlights();
+            return;
+        }
+        // Repaint only the fading passage.
+        if let Some((range, mine, visible)) = target {
+            self.ui(|ui| {
+                if let Some(storage) = unsafe { ui.reader.textStorage() } {
+                    if range.location + range.length <= storage.length() {
+                        render::apply_highlight(&storage, range, mine, strength, visible);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Focuses highlight `i` and scrolls to it; it then fades back to soft.
+    fn reveal_highlight(&self, i: usize) {
+        let range = {
+            let mut state = self.ivars().state.borrow_mut();
+            let Some(cur) = state.current.as_mut() else { return };
+            cur.focused = cur.highlights.as_ref().and_then(|h| h.get(i)).map(|h| h.event_id.clone());
+            cur.anchors.get(i).copied().flatten()
+        };
+        self.start_focus_fade();
+        if let Some(r) = range {
+            self.ui(|ui| {
+                ui.reader.scrollRangeToVisible(r);
+                ui.reader.showFindIndicatorForRange(r);
+            });
+        }
+    }
+
+    fn show_message(&self, title: &str, body: &str) {
+        self.clear_audio_cards();
+        let doc = Document {
+            meta: boris_core::Meta { title: title.to_string(), ..Default::default() },
+            blocks: vec![boris_core::Block::Paragraph(vec![boris_core::Span::plain(body)])],
+        };
+        let scale = self.ivars().state.borrow().scale;
+        let rendered = render::render(mtm(), &doc, scale);
+        // Drop the "min read" meta line for messages.
+        let meta_start = boris_core::document::utf16_len(title) + 1;
+        let meta_len = rendered.header_utf16 - meta_start;
+        rendered.string.replaceCharactersInRange_withString(NSRange::new(meta_start, meta_len), &ns(""));
+        self.ui(|ui| {
+            if let Some(storage) = unsafe { ui.reader.textStorage() } {
+                storage.setAttributedString(&rendered.string);
+            }
+        });
+        self.center_column();
+    }
+
+    fn show_panel(&self, highlights: &[Highlight], anchors: &[Option<NSRange>]) {
+        self.update_highlight_count();
+        let text = NSMutableAttributedString::new();
+        let heading = if highlights.is_empty() { "No highlights yet".to_string() } else { format!("{} highlights", highlights.len()) };
+        append(&text, &format!("{heading}\n\n"), &NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightSemibold }), &NSColor::secondaryLabelColor(), None);
+        let me = self.ivars().state.borrow().session.as_ref().map(|s| s.public_key().to_hex());
+        let focused = self.ivars().state.borrow().current.as_ref().and_then(|c| c.focused.clone());
+        let mut order: Vec<usize> = (0..highlights.len()).collect();
+        // In reading order where anchored; unanchored last.
+        order.sort_by_key(|&i| anchors.get(i).copied().flatten().map(|r| r.location).unwrap_or(usize::MAX));
+        for i in order {
+            let h = &highlights[i];
+            let mine = me.as_deref() == Some(h.pubkey.as_str());
+            // Whitespace tidied for display (older highlights may carry doubled spaces).
+            let quote = format!("\u{201C}{}\u{201D}\n", h.text.split_whitespace().collect::<Vec<_>>().join(" "));
+            let link = anchors.get(i).copied().flatten().map(|_| format!("boris-highlight:{i}"));
+            let level = if mine { NSColor::systemPurpleColor() } else { NSColor::systemOrangeColor() };
+            append(&text, "\u{258D} ", &NSFont::systemFontOfSize(14.0), &level, None);
+            let quote_color = if focused.as_deref() == Some(h.event_id.as_str()) { NSColor::labelColor() } else { NSColor::secondaryLabelColor() };
+            append(&text, &quote, &render::body_font(14.0), &quote_color, link.as_deref());
+            let who = if mine { "You" } else { "Nostrverse" };
+            let date = chrono::DateTime::from_timestamp(h.created_at, 0).map(|d| d.format("%b %-d, %Y").to_string()).unwrap_or_default();
+            let note = if link.is_none() { " · not found in this version" } else { "" };
+            let mut meta = format!("{who} · {date}{note}\n");
+            if let Some(c) = &h.comment {
+                meta.push_str(&format!("{c}\n"));
+            }
+            meta.push('\n');
+            append(&text, &meta, &NSFont::systemFontOfSize(11.0), &NSColor::tertiaryLabelColor(), None);
+        }
+        self.ui(|ui| {
+            if let Some(storage) = unsafe { ui.panel.textStorage() } {
+                storage.setAttributedString(&text);
+            }
+        });
+    }
+
+    fn column_width(&self) -> f64 {
+        self.ui(|ui| ui.reader.frame().size.width - 2.0 * ui.reader.textContainerInset().width).unwrap_or(COLUMN_WIDTH)
+    }
+
+    /// Keeps the text in a centred column of at most COLUMN_WIDTH points.
+    fn center_column(&self) {
+        let scale = self.ivars().state.borrow().scale;
+        self.ui(|ui| {
+            let width = ui.reader.frame().size.width;
+            let column = COLUMN_WIDTH * scale.max(1.0);
+            let inset = ((width - column) / 2.0).max(28.0);
+            let current = ui.reader.textContainerInset();
+            if (current.width - inset).abs() > 0.5 {
+                ui.reader.setTextContainerInset(NSSize::new(inset, READER_VERTICAL_INSET));
+            }
+        });
+        self.layout_audio_cards();
+    }
+
+    fn zoom(&self, delta: f64) {
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            state.scale = (state.scale + delta).clamp(0.7, 1.8);
+        }
+        self.rerender(false);
+    }
+
+    // -----------------------------------------------------------------------
+    // Saving & managing links
+    // -----------------------------------------------------------------------
+
+    fn save_link(&self) {
+        let Some(url) = self.ui(|ui| ui.field.stringValue().to_string().trim().to_string()) else { return };
+        if url.is_empty() {
+            return;
+        }
+        let url = if url.contains("://") { url } else { format!("https://{url}") };
+        if web_bookmark_identifier(&url).is_err() {
+            alert(mtm(), "That isn't a link", "Paste a full web address, like https://example.com/article.");
+            return;
+        }
+        let (session, reader) = {
+            let state = self.ivars().state.borrow();
+            (state.session.clone(), state.reader.clone())
+        };
+        let Some(session) = session else {
+            self.set_status("Still connecting — try again in a moment");
+            return;
+        };
+        self.set_status("Saving…");
+        spawn(async move {
+            // Look up the page title so the list reads well (best effort).
+            let doc = tokio::time::timeout(Duration::from_secs(10), reader.read_url(&url)).await.ok().and_then(Result::ok);
+            let title = doc.as_ref().map(|d| d.meta.title.clone()).filter(|t| !t.is_empty() && t != &url);
+            let description = doc.as_ref().and_then(|d| d.meta.summary.clone());
+            let result = session
+                .save_web_bookmark(&url, title.as_deref(), description.as_deref(), &[])
+                .await
+                .map(|b| ReadingItem {
+                    target: ItemTarget::Web { url: b.url.clone() },
+                    title: b.title.clone(),
+                    description: Some(b.description.clone()).filter(|d| !d.is_empty()),
+                    tags: b.tags.clone(),
+                    saved_at: b.created_at,
+                    web_bookmark: Some(b),
+                    relay_hint: None,
+                    missing: false,
+                    position: 0,
+                    author: None,
+                    event_kind: None,
+                })
+                .map_err(|e| e.to_string());
+            post(Msg::Saved(result));
+        });
+    }
+
+    fn refresh(&self) {
+        let Some(session) = self.ivars().state.borrow().session.clone() else { return };
+        self.set_status("Refreshing…");
+        let Some(feed) = self.ivars().state.borrow().feed.clone() else { return };
+        spawn(async move {
+            sync_list(&session, &feed).await;
+        });
+    }
+
+    fn selected_item(&self) -> Option<ReadingItem> {
+        let row = self.ui(|ui| ui.table.selectedRow())?;
+        self.ivars().state.borrow().at(usize::try_from(row).ok()?).cloned()
+    }
+
+    fn delete_selected(&self) {
+        let Some(item) = self.selected_item() else { return };
+        let Some(bookmark) = item.web_bookmark.clone() else {
+            alert(mtm(), "Can't remove this one yet", "This item comes from a Nostr bookmark list. Removing list items is coming soon.");
+            return;
+        };
+        if !confirm(mtm(), "Remove from reading list?", &item.display_title(), "Remove") {
+            return;
+        }
+        let Some(session) = self.ivars().state.borrow().session.clone() else { return };
+        let key = item.key();
+        spawn(async move {
+            post(Msg::Deleted(session.delete_web_bookmark(&bookmark).await.map(|_| key).map_err(|e| e.to_string())));
+        });
+    }
+
+    fn open_original(&self) {
+        let item = self.ivars().state.borrow().current.as_ref().map(|c| c.item.clone()).or_else(|| self.selected_item());
+        let url = match item.map(|i| i.target) {
+            Some(ItemTarget::Web { url }) => url,
+            Some(ItemTarget::Article { coordinate }) => format!("https://read.withboris.com/a/{}", boris_nostr::naddr(&coordinate).unwrap_or(coordinate)),
+            Some(ItemTarget::Event { id }) => format!("https://njump.me/{}", boris_nostr::nevent(&id).unwrap_or(id)),
+            None => return,
+        };
+        if let Some(u) = NSURL::URLWithString(&ns(&url)) {
+            NSWorkspace::sharedWorkspace().openURL(&u);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Appearance (light / dark)
+// ---------------------------------------------------------------------------
+
+/// A focused highlight (clicked in the column, or just made) stays at full
+/// strength this long, then fades back to soft over `FOCUS_FADE`.
+const FOCUS_HOLD: Duration = Duration::from_secs(15);
+const FOCUS_FADE: Duration = Duration::from_secs(10);
+const FADE_STEP: Duration = Duration::from_millis(100);
+
+/// Space above and below the text in the reader (points).
+const READER_VERTICAL_INSET: f64 = 26.0;
+
+const THEME_ITEM: &str = "BorisTheme";
+const HL_NAV_ITEM: &str = "BorisHighlightNav";
+const HL_COUNT_ITEM: &str = "BorisHighlightCount";
+const HL_TOGGLE_ITEM: &str = "BorisHighlightToggle";
+const HIDDEN_KEY: &str = "BorisHighlightsHidden";
+const LAST_ITEM_KEY: &str = "BorisLastItem";
+const FILTER_KEY: &str = "BorisFilter";
+
+/// Segment index for a filter: 0 = All, then Category::ALL order.
+fn filter_segment(filter: Option<boris_core::events::Category>) -> NSInteger {
+    match filter {
+        None => 0,
+        Some(c) => 1 + boris_core::events::Category::ALL.iter().position(|x| *x == c).unwrap_or(0) as NSInteger,
+    }
+}
+
+fn segment_filter(segment: NSInteger) -> Option<boris_core::events::Category> {
+    usize::try_from(segment).ok().and_then(|s| s.checked_sub(1)).and_then(|i| boris_core::events::Category::ALL.get(i).copied())
+}
+const THEME_DEFAULTS_KEY: &str = "BorisTheme";
+
+/// Sidebar toggle on the left; appearance and highlights toggle on the right.
+fn toolbar_identifiers() -> Retained<objc2_foundation::NSArray<NSString>> {
+    let (theme, nav, count, toggle) = (ns(THEME_ITEM), ns(HL_NAV_ITEM), ns(HL_COUNT_ITEM), ns(HL_TOGGLE_ITEM));
+    unsafe {
+        objc2_foundation::NSArray::from_slice(&[
+            objc2_app_kit::NSToolbarToggleSidebarItemIdentifier,
+            objc2_app_kit::NSToolbarFlexibleSpaceItemIdentifier,
+            &*count,
+            &*nav,
+            &*toggle,
+            &*theme,
+            objc2_app_kit::NSToolbarToggleInspectorItemIdentifier,
+        ])
+    }
+}
+
+fn is_dark(mtm: MainThreadMarker) -> bool {
+    let appearance = NSApplication::sharedApplication(mtm).effectiveAppearance();
+    let names = unsafe { objc2_foundation::NSArray::from_slice(&[objc2_app_kit::NSAppearanceNameAqua, objc2_app_kit::NSAppearanceNameDarkAqua]) };
+    appearance
+        .bestMatchFromAppearancesWithNames(&names)
+        .is_some_and(|n| unsafe { &*n == objc2_app_kit::NSAppearanceNameDarkAqua })
+}
+
+fn apply_appearance(mtm: MainThreadMarker, dark: bool) {
+    let name = unsafe { if dark { objc2_app_kit::NSAppearanceNameDarkAqua } else { objc2_app_kit::NSAppearanceNameAqua } };
+    let appearance = objc2_app_kit::NSAppearance::appearanceNamed(name);
+    NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
+}
+
+/// The saved choice, or `None` to follow the system.
+fn saved_theme() -> Option<bool> {
+    let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+    match defaults.stringForKey(&ns(THEME_DEFAULTS_KEY))?.to_string().as_str() {
+        "dark" => Some(true),
+        "light" => Some(false),
+        _ => None,
+    }
+}
+
+fn highlights_icon(hidden: bool) -> Option<Retained<NSImage>> {
+    let (symbol, label) = if hidden { ("eye.slash", "Show highlights") } else { ("eye", "Hide highlights") };
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), Some(&ns(label)))
+}
+
+fn highlights_tooltip(hidden: bool) -> &'static str {
+    if hidden {
+        "Highlights hidden \u{2014} click to show (\u{2303}\u{2318}H)"
+    } else {
+        "Highlights shown \u{2014} click to hide (\u{2303}\u{2318}H)"
+    }
+}
+
+/// Icon shows what clicking switches *to*: a sun in dark mode, a moon in light.
+fn theme_icon(dark: bool) -> Option<Retained<NSImage>> {
+    let (symbol, label) = if dark { ("sun.max", "Switch to light mode") } else { ("moon", "Switch to dark mode") };
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), Some(&ns(label)))
+}
+
+impl Controller {
+    /// The reader's background: a very subtle paper texture for the current appearance.
+    fn apply_paper(&self) {
+        let color = crate::paper::background(is_dark(mtm()));
+        self.ui(|ui| {
+            ui.reader.setBackgroundColor(&color);
+            if let Some(scroll) = ui.reader.enclosingScrollView() {
+                scroll.setBackgroundColor(&color);
+            }
+        });
+    }
+
+    fn set_dark(&self, dark: bool) {
+        let mtm = mtm();
+        apply_appearance(mtm, dark);
+        let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+        unsafe { defaults.setObject_forKey(Some(&ns(if dark { "dark" } else { "light" })), &ns(THEME_DEFAULTS_KEY)) };
+        self.ui(|ui| ui.theme_item.setImage(theme_icon(dark).as_deref()));
+        self.apply_paper();
+        // Colours are dynamic system colours; redraw so everything picks them up.
+        self.ui(|ui| {
+            ui.reader.setNeedsDisplay(true);
+            ui.table.reloadData();
+        });
+    }
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+}
+
+fn view_controller(mtm: MainThreadMarker, view: &NSView) -> Retained<NSViewController> {
+    let vc = NSViewController::new(mtm);
+    vc.setView(view);
+    vc
+}
+
+fn append(text: &NSMutableAttributedString, s: &str, font: &NSFont, color: &NSColor, link: Option<&str>) {
+    let start = text.length();
+    text.appendAttributedString(&NSAttributedString::from_nsstring(&ns(s)));
+    let range = NSRange::new(start, text.length() - start);
+    unsafe {
+        text.addAttribute_value_range(objc2_app_kit::NSFontAttributeName, font, range);
+        text.addAttribute_value_range(objc2_app_kit::NSForegroundColorAttributeName, color, range);
+        if let Some(l) = link {
+            if let Some(url) = NSURL::URLWithString(&ns(l)) {
+                text.addAttribute_value_range(objc2_app_kit::NSLinkAttributeName, &url, NSRange::new(start, range.length.saturating_sub(1)));
+            }
+        }
+    }
+}
+
+fn row_string(item: &ReadingItem) -> Retained<NSMutableAttributedString> {
+    let text = NSMutableAttributedString::new();
+    // Notes/articles whose content hasn't arrived yet: a placeholder, not "Note".
+    let loading = item.title.is_none() && !item.missing && !matches!(item.target, ItemTarget::Web { .. });
+    let (title, color) = if loading {
+        ("Loading\u{2026}".to_string(), NSColor::quaternaryLabelColor())
+    } else {
+        (item.display_title(), NSColor::secondaryLabelColor())
+    };
+    append(&text, &format!("{title}\n"), &NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightMedium }), &color, None);
+    // Each line truncates on its own: title, then source · age.
+    let para = objc2_app_kit::NSMutableParagraphStyle::new();
+    para.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    para.setParagraphSpacing(2.0);
+    // Subheading: who wrote it and where it links, then when it was saved.
+    let mut parts: Vec<String> = Vec::new();
+    match &item.target {
+        ItemTarget::Web { .. } => parts.extend(item.domain()),
+        _ if item.missing => parts.push("Not found on your relays".into()),
+        ItemTarget::Article { .. } => parts.extend(item.author.clone()),
+        ItemTarget::Event { .. } => {
+            parts.extend(item.author.clone());
+            if let Some(link) = item.description.as_deref().and_then(|u| u.split("://").nth(1)) {
+                parts.push(link.split('/').next().unwrap_or(link).trim_start_matches("www.").to_string());
+            }
+        }
+    }
+    parts.push(age(item.saved_at));
+    append(&text, &parts.join(" \u{00B7} "), &NSFont::systemFontOfSize(11.0), &NSColor::tertiaryLabelColor(), None);
+    unsafe {
+        text.addAttribute_value_range(objc2_app_kit::NSParagraphStyleAttributeName, &para, NSRange::new(0, text.length()));
+    }
+    text
+}
+
+fn age(ts: i64) -> String {
+    let d = boris_nostr::now() - ts;
+    match d {
+        _ if d < 3600 => "just now".into(),
+        _ if d < 86_400 => format!("{}h ago", d / 3600),
+        _ if d < 7 * 86_400 => format!("{}d ago", d / 86_400),
+        _ => chrono::DateTime::from_timestamp(ts, 0).map(|t| t.format("%b %-d, %Y").to_string()).unwrap_or_default(),
+    }
+}
+
+fn alert(mtm: MainThreadMarker, title: &str, body: &str) {
+    let a = NSAlert::new(mtm);
+    a.setMessageText(&ns(title));
+    a.setInformativeText(&ns(body));
+    a.runModal();
+}
+
+fn confirm(mtm: MainThreadMarker, title: &str, body: &str, action: &str) -> bool {
+    let a = NSAlert::new(mtm);
+    a.setAlertStyle(NSAlertStyle::Warning);
+    a.setMessageText(&ns(title));
+    a.setInformativeText(&ns(body));
+    a.addButtonWithTitle(&ns(action));
+    a.addButtonWithTitle(&ns("Cancel"));
+    a.runModal() == NSAlertFirstButtonReturn
+}
+
+/// Asks for an nsec (or ncryptsec + password). `None` = user chose Quit.
+fn prompt_for_key(mtm: MainThreadMarker) -> Option<Keys> {
+    let mut error: Option<String> = None;
+    loop {
+        let a = NSAlert::new(mtm);
+        a.setMessageText(&ns("Sign in to Boris"));
+        let mut info = "Paste your nsec (or ncryptsec). It's stored only in your macOS Keychain and never leaves this Mac.".to_string();
+        if let Some(e) = &error {
+            info = format!("{e}\n\n{info}");
+        }
+        a.setInformativeText(&ns(&info));
+        a.addButtonWithTitle(&ns("Sign In"));
+        a.addButtonWithTitle(&ns("Quit"));
+        let field = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), rect(0.0, 0.0, 320.0, 24.0));
+        field.setPlaceholderString(Some(&ns("nsec1…")));
+        a.setAccessoryView(Some(&field));
+        a.window().setInitialFirstResponder(Some(&field));
+        if a.runModal() != NSAlertFirstButtonReturn {
+            return None;
+        }
+        let secret = field.stringValue().to_string();
+        let password = if secret.trim().starts_with("ncryptsec1") { prompt_password(mtm) } else { None };
+        match keychain::parse_secret(&secret, password.as_deref()) {
+            Ok(keys) => return Some(keys),
+            Err(e) => error = Some(e.to_string()),
+        }
+    }
+}
+
+/// Shows which relays Boris publishes to and reads from, and their state.
+fn show_relay_report(mtm: MainThreadMarker, report: &[boris_nostr::RelayReport]) {
+    let config = boris_nostr::relay_config();
+    let role = |r: &boris_nostr::RelayReport| -> &'static str {
+        if r.write {
+            "publish + read"
+        } else if config.indexers.contains(&r.url.trim_end_matches('/').to_string()) {
+            "profiles & relay lists"
+        } else if config.search.contains(&r.url.trim_end_matches('/').to_string()) {
+            "note lookup"
+        } else {
+            "read"
+        }
+    };
+    let connected = report.iter().filter(|r| r.connected).count();
+    let lines: Vec<String> = report
+        .iter()
+        .map(|r| {
+            let dot = if r.connected { "\u{25CF}" } else { "\u{25CB}" };
+            let state = if r.connected { String::new() } else { format!(" \u{2014} {}", r.status.to_lowercase()) };
+            format!("{dot} {}  ({}){state}", r.url.trim_start_matches("wss://").trim_end_matches('/'), role(r))
+        })
+        .collect();
+    let a = NSAlert::new(mtm);
+    a.setMessageText(&ns(&format!("Relays \u{2014} {connected} of {} connected", report.len())));
+    a.setInformativeText(&ns(&format!(
+        "Bookmarks and highlights are published to the \u{201C}publish\u{201D} relays (shared with the browser extension, plus your own write relays). Your reading list is read from all of them.\n\n{}",
+        lines.join("\n")
+    )));
+    a.runModal();
+}
+
+/// Asks for a highlight comment. `None` = cancelled.
+fn prompt_comment(mtm: MainThreadMarker, quote: &str) -> Option<String> {
+    let a = NSAlert::new(mtm);
+    a.setMessageText(&ns("Highlight with comment"));
+    let shown: String = quote.chars().take(160).collect();
+    let ellipsis = if quote.chars().count() > 160 { "\u{2026}" } else { "" };
+    a.setInformativeText(&ns(&format!("\u{201C}{shown}{ellipsis}\u{201D}")));
+    a.addButtonWithTitle(&ns("Highlight"));
+    a.addButtonWithTitle(&ns("Cancel"));
+    let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(0.0, 0.0, 360.0, 24.0));
+    field.setPlaceholderString(Some(&ns("Your comment")));
+    a.setAccessoryView(Some(&field));
+    a.window().setInitialFirstResponder(Some(&field));
+    (a.runModal() == NSAlertFirstButtonReturn).then(|| field.stringValue().to_string())
+}
+
+fn prompt_password(mtm: MainThreadMarker) -> Option<String> {
+    let a = NSAlert::new(mtm);
+    a.setMessageText(&ns("Password for your ncryptsec"));
+    a.addButtonWithTitle(&ns("Unlock"));
+    a.addButtonWithTitle(&ns("Cancel"));
+    let field = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), rect(0.0, 0.0, 320.0, 24.0));
+    a.setAccessoryView(Some(&field));
+    a.window().setInitialFirstResponder(Some(&field));
+    (a.runModal() == NSAlertFirstButtonReturn).then(|| field.stringValue().to_string())
+}
+
+fn build_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let bar = NSMenu::new(mtm);
+    let cmd = NSEventModifierFlags::Command;
+    let shift_cmd = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
+
+    let app_menu = submenu(mtm, &bar, "Boris");
+    add_item(mtm, &app_menu, "About Boris", Some(sel!(orderFrontStandardAboutPanel:)), "", cmd);
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_item(mtm, &app_menu, "Sign Out…", Some(sel!(signOut:)), "", cmd);
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_item(mtm, &app_menu, "Hide Boris", Some(sel!(hide:)), "h", cmd);
+    add_item(mtm, &app_menu, "Quit Boris", Some(sel!(terminate:)), "q", cmd);
+
+    let file = submenu(mtm, &bar, "File");
+    add_item(mtm, &file, "Save Link…", Some(sel!(focusSaveField:)), "n", cmd);
+    add_item(mtm, &file, "Refresh Reading List", Some(sel!(refresh:)), "r", cmd);
+    add_item(mtm, &file, "Relay Status\u{2026}", Some(sel!(relayStatus:)), "", cmd);
+    add_item(mtm, &file, "Open Original", Some(sel!(openOriginal:)), "o", shift_cmd);
+    file.addItem(&NSMenuItem::separatorItem(mtm));
+    add_item(mtm, &file, "Remove from Reading List", Some(sel!(deleteBookmark:)), "\u{8}", cmd);
+    add_item(mtm, &file, "Close Window", Some(sel!(performClose:)), "w", cmd);
+
+    let edit = submenu(mtm, &bar, "Edit");
+    add_item(mtm, &edit, "Cut", Some(sel!(cut:)), "x", cmd);
+    add_item(mtm, &edit, "Copy", Some(sel!(copy:)), "c", cmd);
+    add_item(mtm, &edit, "Paste", Some(sel!(paste:)), "v", cmd);
+    add_item(mtm, &edit, "Select All", Some(sel!(selectAll:)), "a", cmd);
+    edit.addItem(&NSMenuItem::separatorItem(mtm));
+    add_item(mtm, &edit, "Highlight Selection", Some(sel!(highlightSelection:)), "h", shift_cmd);
+    add_item(mtm, &edit, "Highlight with Comment\u{2026}", Some(sel!(highlightWithComment:)), "h", shift_cmd | NSEventModifierFlags::Option);
+    edit.addItem(&NSMenuItem::separatorItem(mtm));
+    let find = add_item(mtm, &edit, "Find…", Some(sel!(performFindPanelAction:)), "f", cmd);
+    find.setTag(1);
+    let next = add_item(mtm, &edit, "Find Next", Some(sel!(performFindPanelAction:)), "g", cmd);
+    next.setTag(2);
+
+    let view = submenu(mtm, &bar, "View");
+    add_item(mtm, &view, "Actual Size", Some(sel!(actualSizeText:)), "0", cmd);
+    add_item(mtm, &view, "Bigger Text", Some(sel!(biggerText:)), "+", cmd);
+    add_item(mtm, &view, "Smaller Text", Some(sel!(smallerText:)), "-", cmd);
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    add_item(mtm, &view, "Toggle Light / Dark Mode", Some(sel!(toggleTheme:)), "l", cmd);
+    add_item(mtm, &view, "Play / Pause Audio", Some(sel!(playPauseAudio:)), "p", NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    add_item(mtm, &view, "Show / Hide Highlights", Some(sel!(toggleHighlights:)), "h", NSEventModifierFlags::Command | NSEventModifierFlags::Control);
+    add_item(mtm, &view, "Next Highlight", Some(sel!(nextHighlight:)), "]", cmd);
+    add_item(mtm, &view, "Previous Highlight", Some(sel!(previousHighlight:)), "[", cmd);
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    add_item(mtm, &view, "Toggle Sidebar", Some(sel!(toggleSidebar:)), "s", NSEventModifierFlags::Command | NSEventModifierFlags::Control);
+    add_item(mtm, &view, "Toggle Highlights", Some(sel!(toggleInspector:)), "i", NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    add_item(mtm, &view, "Enter Full Screen", Some(sel!(toggleFullScreen:)), "f", NSEventModifierFlags::Command | NSEventModifierFlags::Control);
+
+    let window = submenu(mtm, &bar, "Window");
+    add_item(mtm, &window, "Minimize", Some(sel!(performMiniaturize:)), "m", cmd);
+    add_item(mtm, &window, "Zoom", Some(sel!(performZoom:)), "", cmd);
+    NSApplication::sharedApplication(mtm).setWindowsMenu(Some(&window));
+    bar
+}
+
+fn submenu(mtm: MainThreadMarker, bar: &NSMenu, title: &str) -> Retained<NSMenu> {
+    let item = NSMenuItem::new(mtm);
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(title));
+    item.setSubmenu(Some(&menu));
+    bar.addItem(&item);
+    menu
+}
+
+fn add_item(mtm: MainThreadMarker, menu: &NSMenu, title: &str, action: Option<Sel>, key: &str, mods: NSEventModifierFlags) -> Retained<NSMenuItem> {
+    let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &ns(title), action, &ns(key)) };
+    item.setKeyEquivalentModifierMask(mods);
+    menu.addItem(&item);
+    item
+}
+
+pub fn run() {
+    let mtm = mtm();
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    let controller = Controller::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+    app.run();
+}

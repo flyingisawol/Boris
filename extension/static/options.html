@@ -1,0 +1,39 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Boris — Options</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body class="options">
+  <h1><img src="icons/icon-48.png" alt="" /> Boris</h1>
+  <p class="lede">Save any page to your Boris reading list with <kbd>⌥⇧B</kbd>, or right-click a link → <em>Save link to Boris</em>.
+    Links are saved as Nostr web bookmarks (NIP-B0) and appear in Boris on every device.</p>
+
+  <section id="account" hidden>
+    <h2>Account</h2>
+    <p><code id="npub"></code></p>
+    <p class="meta" id="relays"></p>
+    <div class="row">
+      <button id="lock" class="secondary">Lock now</button>
+      <button id="remove" class="danger">Remove key</button>
+    </div>
+  </section>
+
+  <section id="setup-section">
+    <h2>Your key</h2>
+    <p class="meta">Your key is encrypted with your passphrase (NIP-49) before it's stored. You'll enter the passphrase once per browser session; the unlocked key is kept only in memory.</p>
+    <form id="setup-form">
+      <label>nsec or ncryptsec <input id="secret" type="password" placeholder="nsec1… or ncryptsec1…" autocomplete="off" /></label>
+      <label>Passphrase <input id="pass1" type="password" autocomplete="new-password" /></label>
+      <label id="pass2-label">Confirm passphrase <input id="pass2" type="password" autocomplete="new-password" /></label>
+      <button type="submit" id="save-key">Save key</button>
+    </form>
+  </section>
+
+  <p class="meta">Change the shortcut at <code>chrome://extensions/shortcuts</code>.</p>
+  <p class="error" id="error" hidden></p>
+  <p class="ok" id="ok" hidden></p>
+  <script src="options.js"></script>
+</body>
+</html>
