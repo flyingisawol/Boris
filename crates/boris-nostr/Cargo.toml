@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 boris-core.workspace = true
 nostr-sdk = "0.45"
-nostr = { version = "0.45", features = ["nip04", "nip44", "nip49"] }
+nostr = { version = "0.45", features = ["nip04", "nip44", "nip49", "os-rng"] }
 security-framework = "3"
 serde.workspace = true
 serde_json.workspace = true
@@ -21,3 +21,4 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["c
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+nostr-sdk = { version = "0.45", features = ["local-relay"] }

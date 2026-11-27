@@ -300,6 +300,12 @@ pub struct ReadingItem {
     /// Kind of the referenced event, once fetched (e.g. 1 note, 30023 article).
     #[serde(default)]
     pub event_kind: Option<u16>,
+    /// Archived (finished reading): a 📚 reaction by the user, like web Boris.
+    #[serde(default)]
+    pub archived: bool,
+    /// Ids of the archive reactions (deleted to un-archive).
+    #[serde(default)]
+    pub archive_reactions: Vec<String>,
 }
 
 /// What a reading-list item is, for filtering.
@@ -488,6 +494,8 @@ pub fn build_reading_list(events: &[RawEvent]) -> Vec<ReadingItem> {
                         position: 0,
                         author: None,
                         event_kind: None,
+                        archived: false,
+                        archive_reactions: vec![],
                     });
                 }
             }
@@ -510,9 +518,105 @@ pub fn build_reading_list(events: &[RawEvent]) -> Vec<ReadingItem> {
         }
     }
     let mut list: Vec<ReadingItem> = items.into_values().collect();
+    apply_archives(&mut list, events, &deleted);
     // Newest first; within one list version, later entries are newer.
     list.sort_by(|a, b| b.saved_at.cmp(&a.saved_at).then_with(|| b.position.cmp(&a.position)).then_with(|| a.key().cmp(&b.key())));
     list
+}
+
+// ---------------------------------------------------------------------------
+// Archive (finished reading) — the same reactions web Boris uses.
+// ---------------------------------------------------------------------------
+
+/// The reaction content that means "archived" (web Boris).
+pub const ARCHIVE_EMOJI: &str = "\u{1F4DA}";
+
+/// URL form used in website archive reactions, matching web Boris: no
+/// fragment, no trailing slash.
+pub fn archive_url_key(url: &str) -> String {
+    match Url::parse(url.trim()) {
+        Ok(mut u) => {
+            u.set_fragment(None);
+            let s = u.to_string();
+            s.strip_suffix('/').map(str::to_string).unwrap_or(s)
+        }
+        Err(_) => url.trim().to_string(),
+    }
+}
+
+/// Archives a web page: kind 17 (reaction to a website) with an `r` tag.
+pub fn website_archive_template(url: &str, now: i64) -> EventTemplate {
+    EventTemplate { kind: kind::WEBSITE_REACTION, created_at: now, tags: vec![tag(&["r", &archive_url_key(url)])], content: ARCHIVE_EMOJI.into() }
+}
+
+/// Archives a Nostr note/article: kind 7 with `e`, `p`, `k` (and `a`).
+pub fn event_archive_template(event_id: &str, author: &str, event_kind: u16, coordinate: Option<&str>, now: i64) -> EventTemplate {
+    let mut tags = vec![tag(&["e", event_id]), tag(&["p", author]), tag(&["k", &event_kind.to_string()])];
+    if let Some(a) = coordinate {
+        tags.push(tag(&["a", a]));
+    }
+    EventTemplate { kind: kind::REACTION, created_at: now, tags, content: ARCHIVE_EMOJI.into() }
+}
+
+/// A NIP-09 deletion request for events (by id) of one kind.
+pub fn deletion_template(ids: &[String], of_kind: u16, now: i64) -> EventTemplate {
+    let mut tags: Vec<Vec<String>> = ids.iter().map(|id| tag(&["e", id])).collect();
+    tags.push(tag(&["k", &of_kind.to_string()]));
+    EventTemplate { kind: kind::DELETION, created_at: now, tags, content: String::new() }
+}
+
+fn apply_archives(list: &mut [ReadingItem], events: &[RawEvent], deleted: &Deletions) {
+    use std::collections::HashMap;
+    let mut urls: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ids: HashMap<String, Vec<String>> = HashMap::new();
+    let mut coords: HashMap<String, Vec<String>> = HashMap::new();
+    for ev in events {
+        if !matches!(ev.kind, kind::REACTION | kind::WEBSITE_REACTION) || ev.content != ARCHIVE_EMOJI || deleted.covers(ev) {
+            continue;
+        }
+        if ev.kind == kind::WEBSITE_REACTION {
+            if let Some(r) = ev.tag("r") {
+                urls.entry(archive_url_key(r)).or_default().push(ev.id.clone());
+            }
+        } else {
+            for e in ev.tags_named("e").filter_map(|t| t.first()) {
+                ids.entry(e.clone()).or_default().push(ev.id.clone());
+            }
+            for a in ev.tags_named("a").filter_map(|t| t.first()) {
+                coords.entry(a.clone()).or_default().push(ev.id.clone());
+            }
+        }
+    }
+    for item in list.iter_mut() {
+        let found = match &item.target {
+            ItemTarget::Web { url } => urls.get(&archive_url_key(url)),
+            ItemTarget::Event { id } => ids.get(id),
+            ItemTarget::Article { coordinate } => coords.get(coordinate),
+        };
+        if let Some(reactions) = found {
+            item.archived = true;
+            item.archive_reactions = reactions.clone();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Removing an entry from a NIP-51 list (republish the list without it).
+// ---------------------------------------------------------------------------
+
+/// Does this list tag refer to `target`?
+pub fn tag_refers_to(tag: &[String], target: &ItemTarget) -> bool {
+    match (tag.first().map(String::as_str), tag.get(1), target) {
+        (Some("r"), Some(v), ItemTarget::Web { url }) => normalize_url_key(v) == normalize_url_key(url),
+        (Some("a"), Some(v), ItemTarget::Article { coordinate }) => v == coordinate,
+        (Some("e"), Some(v), ItemTarget::Event { id }) => v == id,
+        _ => false,
+    }
+}
+
+/// The list's tags without entries for `target`, and the removed entries.
+pub fn tags_without(tags: &[Vec<String>], target: &ItemTarget) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+    tags.iter().cloned().partition(|t| !tag_refers_to(t, target))
 }
 
 /// NIP-09 deletions: by event id, or by address up to a timestamp.
@@ -616,7 +720,7 @@ pub fn list_items_from_tags(tags: &[Vec<String>], saved_at: i64) -> Vec<ReadingI
                 _ => return None,
             };
             let relay_hint = t.get(2).filter(|h| h.starts_with("wss://") || h.starts_with("ws://")).cloned();
-            Some(ReadingItem { target, title: None, description: None, tags: vec![], saved_at, web_bookmark: None, relay_hint, missing: false, position: position as u32, author: None, event_kind: None })
+            Some(ReadingItem { target, title: None, description: None, tags: vec![], saved_at, web_bookmark: None, relay_hint, missing: false, position: position as u32, author: None, event_kind: None, archived: false, archive_reactions: vec![] })
         })
         .collect()
 }
@@ -712,6 +816,8 @@ mod tests {
             position: 0,
             author: None,
             event_kind: kind,
+            archived: false,
+            archive_reactions: vec![],
         };
         let web = |u: &str| ItemTarget::Web { url: u.into() };
         let ev = || ItemTarget::Event { id: "x".into() };
@@ -724,6 +830,49 @@ mod tests {
         assert_eq!(item(ev(), Some("https://github.com/x"), Some(1)).category(), Category::Note);
         assert_eq!(item(ev(), None, Some(1)).category(), Category::Note);
         assert!(!is_video_url("https://notyoutube.com.evil/x"));
+    }
+
+    #[test]
+    fn archive_reactions_match_web_boris_and_can_be_undone() {
+        // Web page: kind 17, r = URL without fragment or trailing slash.
+        let t = website_archive_template("https://Blog.example/post/#section", 9);
+        assert_eq!((t.kind, t.content.as_str()), (17, "\u{1F4DA}"));
+        assert_eq!(t.tags, vec![tag(&["r", "https://blog.example/post"])]);
+        // Note/article: kind 7 with e, p, k (and a).
+        let a = event_archive_template("ee", "pp", 30023, Some("30023:pp:d"), 9);
+        assert_eq!(a.tags, vec![tag(&["e", "ee"]), tag(&["p", "pp"]), tag(&["k", "30023"]), tag(&["a", "30023:pp:d"])]);
+
+        let bookmark = ev(39701, 1, vec![tag(&["d", "blog.example/post/"])], "");
+        let note_list = ev(10003, 2, vec![tag(&["e", "noteid"])], "");
+        let mut web_archive = ev(17, 3, t.tags.clone(), "\u{1F4DA}");
+        web_archive.id = "reaction-web".into();
+        let mut note_archive = ev(7, 4, vec![tag(&["e", "noteid"]), tag(&["p", "x"]), tag(&["k", "1"])], "\u{1F4DA}");
+        note_archive.id = "reaction-note".into();
+        let like = ev(7, 5, vec![tag(&["e", "noteid"])], "+");
+        let list = build_reading_list(&[bookmark.clone(), note_list.clone(), web_archive.clone(), note_archive.clone(), like]);
+        assert!(list.iter().all(|i| i.archived), "{list:?}");
+        let web = list.iter().find(|i| matches!(i.target, ItemTarget::Web { .. })).unwrap();
+        assert_eq!(web.archive_reactions, vec!["reaction-web".to_string()]);
+
+        // Un-archive = delete the reaction.
+        let unarchive = ev(5, 6, deletion_template(&["reaction-web".into()], 17, 6).tags, "");
+        let list = build_reading_list(&[bookmark, note_list, web_archive, note_archive, unarchive]);
+        let web = list.iter().find(|i| matches!(i.target, ItemTarget::Web { .. })).unwrap();
+        assert!(!web.archived);
+        assert!(list.iter().any(|i| i.archived), "the note stays archived");
+    }
+
+    #[test]
+    fn list_entries_can_be_removed_by_target() {
+        let tags = vec![tag(&["d", "x"]), tag(&["e", "aa"]), tag(&["r", "https://www.a.com/p/"]), tag(&["a", "30023:p:d"])];
+        let (kept, removed) = tags_without(&tags, &ItemTarget::Web { url: "https://a.com/p".into() });
+        assert_eq!(removed, vec![tag(&["r", "https://www.a.com/p/"])]);
+        assert_eq!(kept.len(), 3);
+        let (_, removed) = tags_without(&tags, &ItemTarget::Event { id: "aa".into() });
+        assert_eq!(removed.len(), 1);
+        let (kept, removed) = tags_without(&tags, &ItemTarget::Event { id: "zz".into() });
+        assert!(removed.is_empty());
+        assert_eq!(kept, tags, "d tag and others untouched");
     }
 
     #[test]
@@ -757,5 +906,79 @@ mod tests {
         .unwrap();
         assert_eq!(h.source, HighlightSource::Url("https://src.com/a".into()));
         assert_eq!(h.context.as_deref(), Some("the ctx"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// boris:// links (see docs/url-scheme.md)
+// ---------------------------------------------------------------------------
+
+/// Where a `boris://` link points. `Naddr` is decoded by boris-nostr.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpenTarget {
+    Web { url: String },
+    Naddr(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenRequest {
+    pub target: OpenTarget,
+    pub highlight: Option<String>,
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parses `boris://r/<encoded url>` and `boris://a/<naddr>` (+ `?highlight=`).
+pub fn parse_open_url(link: &str) -> Option<OpenRequest> {
+    let rest = link.trim().strip_prefix("boris://")?;
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let highlight = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("highlight="))
+        .filter(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase);
+    let target = if let Some(enc) = path.strip_prefix("r/") {
+        let url = percent_decode(enc)?;
+        let parsed = Url::parse(&url).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        OpenTarget::Web { url }
+    } else if let Some(naddr) = path.strip_prefix("a/") {
+        naddr.starts_with("naddr1").then(|| OpenTarget::Naddr(naddr.to_string()))?
+    } else {
+        return None;
+    };
+    Some(OpenRequest { target, highlight })
+}
+
+#[cfg(test)]
+mod open_url_tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_test_vectors() {
+        let r = parse_open_url("boris://r/https%3A%2F%2Fexample.com%2Fa%20b?highlight=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd").unwrap();
+        assert_eq!(r.target, OpenTarget::Web { url: "https://example.com/a b".into() });
+        assert_eq!(r.highlight.as_deref(), Some("cd".repeat(32).as_str()));
+        assert_eq!(parse_open_url("boris://a/naddr1xyz").unwrap().target, OpenTarget::Naddr("naddr1xyz".into()));
+        assert!(parse_open_url("boris://x/nonsense").is_none());
+        assert!(parse_open_url("boris://r/javascript%3Aalert(1)").is_none());
+        assert!(parse_open_url("boris://e/note1abc").is_none());
     }
 }

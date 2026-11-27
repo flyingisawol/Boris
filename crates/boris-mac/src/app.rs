@@ -24,7 +24,7 @@ use objc2_app_kit::{
     NSImage, NSLineBreakMode, NSMenu, NSMenuItem, NSScrollView, NSSecureTextField, NSSplitViewController, NSSplitViewItem,
     NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSTextField,
     NSTextFieldCell, NSTextView, NSTextViewDelegate, NSView, NSViewController, NSWindow, NSWindowStyleMask,
-    NSWorkspace, NSTextDelegate, NSToolbarDelegate,
+    NSWorkspace, NSTextDelegate, NSToolbarDelegate, NSMenuDelegate,
 };
 use objc2_foundation::{
     NSAttributedString, NSData, NSInteger, NSMutableAttributedString, NSNotification, NSNotificationCenter, NSObject,
@@ -63,7 +63,12 @@ enum Msg {
     Highlights { gen: u64, list: Vec<Highlight> },
     Image { gen: u64, index: usize, bytes: Vec<u8> },
     Saved(Result<ReadingItem, String>),
-    Deleted(Result<String, String>),
+    /// A deletion finished (or failed: the item is put back).
+    Removed { item: ReadingItem, result: Result<boris_nostr::Removal, String> },
+    /// An archive / unarchive finished (or failed: the flag is flipped back).
+    Archived { item: ReadingItem, archived: bool, result: Result<(), String> },
+    /// Something was put back by ⌘Z; the list is refreshed from the store.
+    Restored(Result<String, String>),
     /// Development: write a PNG of the window to this path.
     Snapshot(String),
     /// Progress text for the status line.
@@ -76,6 +81,8 @@ enum Msg {
     Fade { gen: u64, token: u64, strength: f64 },
     /// Development: select a row (as a click would).
     DevSelect(usize),
+    /// A linked highlight fetched by id (it wasn't among the item's highlights).
+    LinkedHighlight { gen: u64, highlight: Highlight },
     /// Titles resolved in the background, merged into whatever list is shown.
     Titles(Vec<ReadingItem>),
     /// Development: flip light/dark.
@@ -256,7 +263,7 @@ struct Ui {
     reader: Retained<NSTextView>,
     panel: Retained<NSTextView>,
     theme_item: Retained<objc2_app_kit::NSToolbarItem>,
-    highlight_button: Retained<objc2_app_kit::NSButton>,
+    highlight_button: Retained<objc2_app_kit::NSBox>,
     sidebar_item: Retained<NSSplitViewItem>,
     filter_control: Retained<objc2_app_kit::NSSegmentedControl>,
     hl_nav_item: Retained<objc2_app_kit::NSToolbarItem>,
@@ -312,16 +319,44 @@ struct State {
     filter: Option<boris_core::events::Category>,
     /// Highlights tinted in the reader ("all"), or not ("none").
     highlights_hidden: bool,
+    /// Showing the Archive (finished items) instead of the reading list.
+    show_archive: bool,
+    /// What ⌘Z undoes, newest last.
+    undo: Vec<UndoAction>,
+    /// A boris:// link that arrived before the session was ready; it wins
+    /// over reopening the last-read item.
+    pending_link: Option<ReadingItem>,
+    /// From a link's `?highlight=`: (item key, highlight id, already fetched by id).
+    focus_link: Option<(String, String, bool)>,
     current: Option<Current>,
     gen: u64,
     scale: f64,
 }
 
+/// An action ⌘Z can undo.
+enum UndoAction {
+    /// Put back an item that was deleted.
+    Restore { item: ReadingItem, removal: boris_nostr::Removal },
+    /// Flip an item's archived state back.
+    Archive { item: ReadingItem, was_archived: bool },
+}
+
 impl State {
-    /// Recomputes the visible rows from the full list and the filter.
+    /// Recomputes the visible rows from the full list and the filter:
+    /// the Archive view shows archived items; every other view hides them.
     fn rebuild_view(&mut self) {
-        let filter = self.filter;
-        self.view = self.items.iter().enumerate().filter(|(_, i)| filter.is_none_or(|f| i.category() == f)).map(|(n, _)| n).collect();
+        let (filter, archive) = (self.filter, self.show_archive);
+        self.view = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| if archive { i.archived } else { !i.archived && filter.is_none_or(|f| i.category() == f) })
+            .map(|(n, _)| n)
+            .collect();
+    }
+
+    fn unread_count(&self) -> usize {
+        self.items.iter().filter(|i| !i.archived).count()
     }
 
     fn at(&self, row: usize) -> Option<&ReadingItem> {
@@ -355,6 +390,15 @@ define_class!(
             spawn(async { boris_nostr::preconnect(&data_dir()).await; });
             self.build_ui();
             self.sign_in();
+        }
+
+        #[unsafe(method(application:openURLs:))]
+        fn open_urls(&self, _app: &NSApplication, urls: &objc2_foundation::NSArray<NSURL>) {
+            let last = urls.iter().last().and_then(|u| u.absoluteString()).map(|s| s.to_string());
+            NSApplication::sharedApplication(mtm()).activate();
+            if let Some(link) = last {
+                self.open_link(&link);
+            }
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -421,6 +465,21 @@ define_class!(
             match item.flatten() {
                 Some(item) => Retained::autorelease_return(item),
                 None => std::ptr::null_mut(),
+            }
+        }
+    }
+
+    unsafe impl NSMenuDelegate for Controller {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            let archived = self.context_item().map(|i| i.archived);
+            if let Some(item) = menu.itemWithTag(3) {
+                item.setTitle(&ns(if archived == Some(true) { "Move Back to Reading List" } else { "Archive" }));
+            }
+            for tag in 1..=4 {
+                if let Some(item) = menu.itemWithTag(tag) {
+                    item.setEnabled(archived.is_some());
+                }
             }
         }
     }
@@ -568,6 +627,49 @@ define_class!(
             });
         }
 
+        #[unsafe(method(rowOpen:))]
+        fn action_row_open(&self, _sender: Option<&AnyObject>) {
+            if let Some(item) = self.context_item() {
+                open_item_in_browser(&item);
+            }
+        }
+
+        #[unsafe(method(rowCopy:))]
+        fn action_row_copy(&self, _sender: Option<&AnyObject>) {
+            if let Some(item) = self.context_item() {
+                let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+                pb.clearContents();
+                unsafe { pb.setString_forType(&ns(&item_link(&item)), objc2_app_kit::NSPasteboardTypeString) };
+                self.set_status("Link copied");
+            }
+        }
+
+        #[unsafe(method(rowArchive:))]
+        fn action_row_archive(&self, _sender: Option<&AnyObject>) {
+            if let Some(item) = self.context_item() {
+                self.toggle_archive(item);
+            }
+        }
+
+        #[unsafe(method(rowDelete:))]
+        fn action_row_delete(&self, _sender: Option<&AnyObject>) {
+            if let Some(item) = self.context_item() {
+                self.delete_item(item);
+            }
+        }
+
+        #[unsafe(method(archiveSelected:))]
+        fn action_archive_selected(&self, _sender: Option<&AnyObject>) {
+            if let Some(item) = self.selected_item() {
+                self.toggle_archive(item);
+            }
+        }
+
+        #[unsafe(method(undoLastChange:))]
+        fn action_undo_last(&self, _target: Option<&AnyObject>) {
+            self.undo_last_change();
+        }
+
         #[unsafe(method(highlightNav:))]
         fn action_highlight_nav(&self, sender: Option<&AnyObject>) {
             let seg = sender.and_then(|s| s.downcast_ref::<objc2_app_kit::NSSegmentedControl>()).map(|c| c.selectedSegment()).unwrap_or(1);
@@ -592,7 +694,11 @@ define_class!(
         #[unsafe(method(filterChanged:))]
         fn action_filter_changed(&self, _sender: Option<&AnyObject>) {
             let segment = self.ui(|ui| ui.filter_control.selectedSegment()).unwrap_or(0);
-            self.set_filter(segment_filter(segment));
+            if segment == ARCHIVE_SEGMENT {
+                self.set_view(None, true);
+            } else {
+                self.set_filter(segment_filter(segment));
+            }
         }
 
         #[unsafe(method(highlightSelection:))]
@@ -688,7 +794,7 @@ impl Controller {
 
         // Type filter: All · Links · Articles · Notes · Videos.
         let filter_control = {
-            let symbols = [("asterisk", "All"), ("link", "Links"), ("newspaper", "Articles"), ("note.text", "Notes"), ("play.rectangle", "Videos")];
+            let symbols = [("asterisk", "All"), ("link", "Links"), ("newspaper", "Articles"), ("note.text", "Notes"), ("play.rectangle", "Videos"), ("archivebox", "Archive")];
             let images: Vec<Retained<NSImage>> = symbols
                 .iter()
                 .filter_map(|(sym, label)| NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(sym), Some(&ns(label))))
@@ -708,9 +814,14 @@ impl Controller {
             control.setSegmentDistribution(objc2_app_kit::NSSegmentDistribution::FillEqually);
             control.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin);
             let saved = objc2_foundation::NSUserDefaults::standardUserDefaults().stringForKey(&ns(FILTER_KEY)).map(|s| s.to_string());
+            let archive = saved.as_deref() == Some("archive");
             let filter = saved.as_deref().and_then(boris_core::events::Category::from_key);
-            control.setSelectedSegment(filter_segment(filter));
-            self.ivars().state.borrow_mut().filter = filter;
+            control.setSelectedSegment(if archive { ARCHIVE_SEGMENT } else { filter_segment(filter) });
+            {
+                let mut state = self.ivars().state.borrow_mut();
+                state.filter = filter;
+                state.show_archive = archive;
+            }
             sidebar.addSubview(&control);
             control
         };
@@ -733,6 +844,27 @@ impl Controller {
         unsafe {
             table.setDataSource(Some(ProtocolObject::from_ref(self)));
             table.setDelegate(Some(ProtocolObject::from_ref(self)));
+        }
+        // Right-click a row: Open in Browser, Copy Link, Archive, Delete.
+        {
+            let menu = NSMenu::new(mtm);
+            let entries: [(&str, Sel, NSInteger); 4] = [
+                ("Open in Browser", sel!(rowOpen:), 1),
+                ("Copy Link", sel!(rowCopy:), 2),
+                ("Archive", sel!(rowArchive:), 3),
+                ("Delete", sel!(rowDelete:), 4),
+            ];
+            for (title, action, tag) in entries {
+                if tag == 3 {
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                }
+                let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &ns(title), Some(action), &ns("")) };
+                unsafe { item.setTarget(Some(self)) };
+                item.setTag(tag);
+                menu.addItem(&item);
+            }
+            menu.setDelegate(Some(ProtocolObject::from_ref(self)));
+            unsafe { table.setMenu(Some(&menu)) };
         }
         let table_scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect(0.0, 30.0, 320.0, 606.0));
         table_scroll.setDocumentView(Some(&table));
@@ -777,6 +909,9 @@ impl Controller {
 
         // Floating "Highlight" button, shown above a selection in the reader.
         let highlight_button = {
+            // Drawn as our own pill (a filled box) rather than a tinted system
+            // button: system bezel colours turn grey whenever the window isn't
+            // frontmost. Solid purple, white text, soft shadow — legible over text.
             let target: &AnyObject = self;
             let button = match NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("highlighter"), Some(&ns("Highlight"))) {
                 Some(image) => unsafe {
@@ -784,13 +919,35 @@ impl Controller {
                 },
                 None => unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("Highlight"), Some(target), Some(sel!(highlightSelection:)), mtm) },
             };
-            button.setControlSize(objc2_app_kit::NSControlSize::Small);
-            button.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+            button.setBordered(false);
+            button.setContentTintColor(Some(&NSColor::whiteColor()));
+            let title = NSMutableAttributedString::new();
+            append(&title, "Highlight", &NSFont::systemFontOfSize_weight(12.5, unsafe { objc2_app_kit::NSFontWeightSemibold }), &NSColor::whiteColor(), None);
+            button.setAttributedTitle(&title);
             button.setToolTip(Some(&ns("Publish this highlight (\u{21E7}\u{2318}H)")));
             button.sizeToFit();
-            button.setHidden(true);
-            reader.addSubview(&button);
-            button
+            let size = button.frame().size;
+            let (w, h) = (size.width + 22.0, 28.0);
+            let pill = objc2_app_kit::NSBox::new(mtm);
+            pill.setBoxType(objc2_app_kit::NSBoxType::Custom);
+            pill.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+            pill.setBorderWidth(0.0);
+            pill.setCornerRadius(h / 2.0);
+            pill.setFillColor(&NSColor::systemPurpleColor());
+            pill.setContentViewMargins(NSSize::new(0.0, 0.0));
+            pill.setFrame(rect(0.0, 0.0, w, h));
+            let shadow = objc2_app_kit::NSShadow::new();
+            shadow.setShadowColor(Some(&NSColor::blackColor().colorWithAlphaComponent(0.4)));
+            shadow.setShadowOffset(NSSize::new(0.0, -2.0));
+            shadow.setShadowBlurRadius(6.0);
+            pill.setShadow(Some(&shadow));
+            if let Some(content) = pill.contentView() {
+                button.setFrame(rect(0.0, 0.0, w, h));
+                content.addSubview(&button);
+            }
+            pill.setHidden(true);
+            reader.addSubview(&pill);
+            pill
         };
 
         // Highlights panel.
@@ -1109,10 +1266,14 @@ impl Controller {
                     state.library = Some(library);
                     state.feed = Some(feed);
                 }
+                let pending = self.ivars().state.borrow_mut().pending_link.take();
+                if let Some(item) = pending {
+                    self.open_linked_item(item);
+                }
                 self.set_status(&format!("{}…{} · loading list", &npub[..12.min(npub.len())], &npub[npub.len().saturating_sub(4)..]));
             }
             Msg::Profile(name) => {
-                let n = self.ivars().state.borrow().items.len();
+                let n = self.ivars().state.borrow().unread_count();
                 if n > 0 {
                     self.set_status(&format!("{name} · {n} to read"));
                 }
@@ -1122,7 +1283,7 @@ impl Controller {
                 self.set_status("Relays returned nothing — showing your saved list");
             }
             Msg::List(Ok(items)) => {
-                let n = items.len();
+                let n = items.iter().filter(|i| !i.archived).count();
                 let selected = {
                     let mut state = self.ivars().state.borrow_mut();
                     state.items = items;
@@ -1147,6 +1308,21 @@ impl Controller {
             Msg::List(Err(e)) => self.set_status(&format!("Couldn't load your list: {e}")),
             Msg::Document { gen, result } => self.on_document(gen, result),
             Msg::HighlightPublished { gen, pending, result } => self.on_highlight_published(gen, pending, result),
+            Msg::LinkedHighlight { gen, highlight } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.gen != gen {
+                        return;
+                    }
+                    if let Some(hs) = state.current.as_mut().map(|c| c.highlights.get_or_insert_with(Vec::new)) {
+                        if !hs.iter().any(|h| h.event_id == highlight.event_id) {
+                            hs.push(highlight);
+                        }
+                    }
+                }
+                self.apply_highlights();
+                self.try_link_focus();
+            }
             Msg::Highlights { gen, list } => {
                 {
                     let mut state = self.ivars().state.borrow_mut();
@@ -1163,6 +1339,7 @@ impl Controller {
                     }
                 }
                 self.apply_highlights();
+                self.try_link_focus();
             }
             Msg::Image { gen, index, bytes } => self.on_image(gen, index, bytes),
             Msg::Saved(Ok(item)) => {
@@ -1172,8 +1349,9 @@ impl Controller {
                     state.items.retain(|i| i.key() != key);
                     let category = item.category();
                     state.items.insert(0, item);
-                    if state.filter.is_some_and(|f| f != category) {
+                    if state.filter.is_some_and(|f| f != category) || state.show_archive {
                         state.filter = None;
+                        state.show_archive = false;
                     }
                     state.rebuild_view();
                 }
@@ -1189,16 +1367,15 @@ impl Controller {
                 self.set_status("Not saved");
                 alert(mtm(), "Couldn't save the link", &e);
             }
-            Msg::Deleted(Ok(key)) => {
-                {
-                    let mut state = self.ivars().state.borrow_mut();
-                    state.items.retain(|i| i.key() != key);
-                    state.rebuild_view();
+            Msg::Removed { item, result } => self.on_removed(item, result),
+            Msg::Archived { item, archived, result } => self.on_archived(item, archived, result),
+            Msg::Restored(result) => match result {
+                Ok(what) => {
+                    self.set_status(&what);
+                    self.reload_local_list();
                 }
-                self.ui(|ui| ui.table.reloadData());
-                self.set_status("Removed from your reading list");
-            }
-            Msg::Deleted(Err(e)) => alert(mtm(), "Couldn't remove the bookmark", &e),
+                Err(e) => alert(mtm(), "Couldn't undo", &e),
+            },
             Msg::Snapshot(path) => self.snapshot(&path),
             Msg::Status(text) => self.set_status(&text),
             Msg::Fade { gen, token, strength } => self.on_fade(gen, token, strength),
@@ -1246,17 +1423,24 @@ impl Controller {
     /// Shows only items of `filter` (`None` = all). The reader keeps whatever
     /// is open; it stays selected if it's in the filtered list.
     fn set_filter(&self, filter: Option<boris_core::events::Category>) {
+        self.set_view(filter, false);
+    }
+
+    /// Shows a category (or all), or the Archive.
+    fn set_view(&self, filter: Option<boris_core::events::Category>, archive: bool) {
         let row = {
             let mut state = self.ivars().state.borrow_mut();
             state.filter = filter;
+            state.show_archive = archive;
             state.rebuild_view();
             let key = state.current.as_ref().map(|c| c.item.key());
             key.and_then(|k| state.row_of(&k))
         };
         let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
-        unsafe { defaults.setObject_forKey(Some(&ns(filter.map(|f| f.key()).unwrap_or("all"))), &ns(FILTER_KEY)) };
+        let key = if archive { "archive" } else { filter.map(|f| f.key()).unwrap_or("all") };
+        unsafe { defaults.setObject_forKey(Some(&ns(key)), &ns(FILTER_KEY)) };
         self.ui(|ui| {
-            ui.filter_control.setSelectedSegment(filter_segment(filter));
+            ui.filter_control.setSelectedSegment(if archive { ARCHIVE_SEGMENT } else { filter_segment(filter) });
             ui.table.reloadData();
             match row {
                 Some(r) => {
@@ -1273,18 +1457,113 @@ impl Controller {
     fn update_filter_tooltips(&self) {
         let counts: Vec<(Option<boris_core::events::Category>, usize)> = {
             let state = self.ivars().state.borrow();
-            let mut v = vec![(None, state.items.len())];
+            let unread = |c: Option<boris_core::events::Category>| state.items.iter().filter(|i| !i.archived && c.is_none_or(|c| i.category() == c)).count();
+            let mut v = vec![(None, unread(None))];
             for c in boris_core::events::Category::ALL {
-                v.push((Some(c), state.items.iter().filter(|i| i.category() == c).count()));
+                v.push((Some(c), unread(Some(c))));
             }
             v
         };
+        let archived = self.ivars().state.borrow().items.iter().filter(|i| i.archived).count();
         self.ui(|ui| {
             for (cat, n) in counts {
                 let label = cat.map(|c| c.label()).unwrap_or("All");
                 ui.filter_control.setToolTip_forSegment(Some(&ns(&format!("{label} ({n})"))), filter_segment(cat));
             }
+            ui.filter_control.setToolTip_forSegment(Some(&ns(&format!("Archive ({archived})"))), ARCHIVE_SEGMENT);
         });
+    }
+
+    /// Opens a `boris://` link (docs/url-scheme.md): selects the row if it's
+    /// bookmarked, otherwise opens it without saving it.
+    fn open_link(&self, link: &str) {
+        use boris_core::events::{parse_open_url, OpenTarget};
+        boris_nostr::log(|| format!("open link: {link}"));
+        let Some(req) = parse_open_url(link) else { return };
+        let (target, relay_hint) = match req.target {
+            OpenTarget::Web { url } => (ItemTarget::Web { url }, None),
+            OpenTarget::Naddr(n) => match boris_nostr::resolve_naddr(&n) {
+                Some(t) => t,
+                None => return,
+            },
+        };
+        let item = ReadingItem {
+            target,
+            title: None,
+            description: None,
+            tags: vec![],
+            saved_at: boris_nostr::now(),
+            web_bookmark: None,
+            relay_hint,
+            missing: false,
+            position: 0,
+            author: None,
+            event_kind: None,
+            archived: false,
+            archive_reactions: vec![],
+        };
+        self.ivars().state.borrow_mut().focus_link = req.highlight.map(|h| (item.key(), h, false));
+        if self.ivars().state.borrow().session.is_none() {
+            self.ivars().state.borrow_mut().pending_link = Some(item);
+            return;
+        }
+        self.open_linked_item(item);
+        // Already open (same item): focus straight away.
+        self.try_link_focus();
+    }
+
+    /// Focuses the highlight a link asked for, once the item's highlights are
+    /// in; if it isn't among them, fetches it by id (once) and adds it.
+    fn try_link_focus(&self) {
+        let (key, id, fetched, gen, session, index, anchored) = {
+            let state = self.ivars().state.borrow();
+            let Some((key, id, fetched)) = state.focus_link.clone() else { return };
+            let Some(cur) = state.current.as_ref() else { return };
+            if cur.item.key() != key {
+                return;
+            }
+            let index = cur.highlights.as_ref().and_then(|hs| hs.iter().position(|h| h.event_id == id));
+            let anchored = index.is_some_and(|i| cur.anchors.get(i).copied().flatten().is_some());
+            (key, id, fetched, state.gen, state.session.clone(), index, anchored)
+        };
+        match index {
+            Some(i) => {
+                if anchored {
+                    self.ivars().state.borrow_mut().focus_link = None;
+                    self.reveal_highlight(i);
+                }
+                // Not anchored yet (text still rendering): a later delivery retries.
+            }
+            None if !fetched => {
+                self.ivars().state.borrow_mut().focus_link = Some((key, id.clone(), true));
+                let Some(session) = session else { return };
+                spawn(async move {
+                    if let Ok(Some(ev)) = session.fetch_event(&id, None).await {
+                        if let Some(highlight) = Highlight::from_event(&ev) {
+                            post(Msg::LinkedHighlight { gen, highlight });
+                        }
+                    }
+                });
+            }
+            None => {}
+        }
+    }
+
+    fn open_linked_item(&self, item: ReadingItem) {
+        let row = self.ivars().state.borrow().row_of(&item.key());
+        match row {
+            Some(r) => {
+                self.ui(|ui| {
+                    ui.table.selectRowIndexes_byExtendingSelection(&objc2_foundation::NSIndexSet::indexSetWithIndex(r), false);
+                    ui.table.scrollRowToVisible(r as NSInteger);
+                });
+            }
+            None => {
+                self.ui(|ui| unsafe { ui.table.deselectAll(None) });
+                self.open_entry(item);
+                self.set_status("Not in your reading list");
+            }
+        };
     }
 
     /// Never leave the reader empty: reopen the last item read (or the
@@ -1294,7 +1573,7 @@ impl Controller {
             let state = self.ivars().state.borrow();
             (state.current.is_some(), state.view.iter().map(|&n| state.items[n].key()).collect::<Vec<_>>())
         };
-        if has_current {
+        if has_current || self.ivars().state.borrow().pending_link.is_some() {
             return;
         }
         if items.is_empty() {
@@ -1335,17 +1614,19 @@ impl Controller {
     // -----------------------------------------------------------------------
 
     fn open_item(&self, row: usize) {
-        if self.ivars().state.borrow().at(row).is_some_and(|i| self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.item.key() == i.key())) {
+        let Some(item) = self.ivars().state.borrow().at(row).cloned() else { return };
+        self.open_entry(item);
+    }
+
+    /// Opens any item — a reading-list row, or a transient one from a link.
+    fn open_entry(&self, item: ReadingItem) {
+        if self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.item.key() == item.key()) {
             return;
         }
         // The previous item's players belong to its text: remove them first.
         self.clear_audio_cards();
         let (item, gen, session, library) = {
             let mut state = self.ivars().state.borrow_mut();
-            let Some(item) = state.at(row).cloned() else { return };
-            if state.current.as_ref().is_some_and(|c| c.item.key() == item.key()) {
-                return;
-            }
             state.gen += 1;
             state.current = Some(Current { item: item.clone(), doc: None, rendered: None, highlights: None, anchors: vec![], highlight_target: None, source_author: None, focused: None, focus_strength: 0.0, fade_token: 0, audio_cards: vec![] });
             (item, state.gen, state.session.clone(), state.library.clone())
@@ -1449,6 +1730,7 @@ impl Controller {
         self.apply_highlights();
         self.center_column();
         self.make_audio_cards(&audios);
+        self.try_link_focus();
     }
 
     fn clear_audio_cards(&self) {
@@ -1456,11 +1738,15 @@ impl Controller {
         for c in cards {
             c.card.removeFromSuperview();
         }
-        // Safety net: player cards are the reader's only NSBox subviews, so
-        // sweep any that were orphaned (they must never outlive their text).
+        // Safety net: sweep any orphaned player cards (they must never outlive
+        // their text). Player cards are the reader's NSBox subviews — except
+        // the Highlight pill, which is also an NSBox and stays.
         self.ui(|ui| {
+            let pill: *const objc2_app_kit::NSBox = &*ui.highlight_button;
             for view in ui.reader.subviews().iter() {
-                if view.downcast_ref::<objc2_app_kit::NSBox>().is_some() {
+                let is_box = view.downcast_ref::<objc2_app_kit::NSBox>().is_some();
+                let is_pill = std::ptr::eq(&*view as *const NSView as *const objc2_app_kit::NSBox, pill);
+                if is_box && !is_pill {
                     view.removeFromSuperview();
                 }
             }
@@ -2140,6 +2426,8 @@ impl Controller {
                     position: 0,
                     author: None,
                     event_kind: None,
+                    archived: false,
+                    archive_reactions: vec![],
                 })
                 .map_err(|e| e.to_string());
             post(Msg::Saved(result));
@@ -2161,18 +2449,179 @@ impl Controller {
     }
 
     fn delete_selected(&self) {
-        let Some(item) = self.selected_item() else { return };
-        let Some(bookmark) = item.web_bookmark.clone() else {
-            alert(mtm(), "Can't remove this one yet", "This item comes from a Nostr bookmark list. Removing list items is coming soon.");
-            return;
+        if let Some(item) = self.selected_item() {
+            self.delete_item(item);
+        }
+    }
+
+    /// The row a context menu is for (the clicked row), else the selected one.
+    fn context_item(&self) -> Option<ReadingItem> {
+        let row = self.ui(|ui| {
+            let clicked = ui.table.clickedRow();
+            if clicked >= 0 { clicked } else { ui.table.selectedRow() }
+        })?;
+        self.ivars().state.borrow().at(usize::try_from(row).ok()?).cloned()
+    }
+
+    /// Takes an item out of the visible list right away; if it was open, the
+    /// next item opens. Returns the row it was on.
+    fn take_out_of_view(&self, key: &str, mutate: impl FnOnce(&mut State)) {
+        let (row, was_current) = {
+            let state = self.ivars().state.borrow();
+            (state.row_of(key), state.current.as_ref().is_some_and(|c| c.item.key() == key))
         };
-        if !confirm(mtm(), "Remove from reading list?", &item.display_title(), "Remove") {
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            mutate(&mut state);
+            state.rebuild_view();
+        }
+        let len = self.ivars().state.borrow().view.len();
+        self.ui(|ui| ui.table.reloadData());
+        if was_current && len > 0 {
+            let next = row.unwrap_or(0).min(len - 1);
+            self.ui(|ui| ui.table.selectRowIndexes_byExtendingSelection(&objc2_foundation::NSIndexSet::indexSetWithIndex(next), false));
+        }
+        self.update_filter_tooltips();
+    }
+
+    /// Deletes immediately (no dialog); ⌘Z puts it back.
+    fn delete_item(&self, item: ReadingItem) {
+        let Some(session) = self.ivars().state.borrow().session.clone() else { return };
+        if !session.can_sign() {
+            alert(mtm(), "Sign in to delete", "This session is read-only.");
             return;
         }
-        let Some(session) = self.ivars().state.borrow().session.clone() else { return };
         let key = item.key();
+        self.take_out_of_view(&key, |s| s.items.retain(|i| i.key() != key));
+        self.set_status("Deleting\u{2026}");
         spawn(async move {
-            post(Msg::Deleted(session.delete_web_bookmark(&bookmark).await.map(|_| key).map_err(|e| e.to_string())));
+            let result = session.remove_item(&item).await.map_err(|e| e.to_string());
+            post(Msg::Removed { item, result });
+        });
+    }
+
+    fn on_removed(&self, item: ReadingItem, result: Result<boris_nostr::Removal, String>) {
+        match result {
+            Ok(removal) => {
+                let title = item.display_title();
+                let check = match &removal {
+                    boris_nostr::Removal::WebBookmark { bookmark, .. } => Some(bookmark.event_id.clone()),
+                    _ => None,
+                };
+                self.push_undo(UndoAction::Restore { item, removal }, "Delete");
+                self.set_status(&format!("Deleted \u{201C}{title}\u{201D} \u{00B7} \u{2318}Z to undo"));
+                // Deletion is a request: report what the relays actually did.
+                if let (Some(id), Some(session)) = (check, self.ivars().state.borrow().session.clone()) {
+                    spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        let (still, asked) = session.relays_still_holding(&id).await;
+                        if asked > 0 {
+                            post(Msg::Status(format!(
+                                "Deleted \u{201C}{title}\u{201D} \u{00B7} {} of {asked} relays removed it",
+                                asked - still
+                            )));
+                        }
+                    });
+                }
+            }
+            Err(e) => {
+                // Put it back where it was.
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.items.push(item);
+                    state.items.sort_by(|a, b| b.saved_at.cmp(&a.saved_at).then_with(|| b.position.cmp(&a.position)));
+                    state.rebuild_view();
+                }
+                self.ui(|ui| ui.table.reloadData());
+                self.set_status("Not deleted");
+                alert(mtm(), "Couldn't delete", &e);
+            }
+        }
+    }
+
+    /// Archive ↔ reading list (⌃⌘A, or the row menu); ⌘Z flips it back.
+    fn toggle_archive(&self, item: ReadingItem) {
+        let Some(session) = self.ivars().state.borrow().session.clone() else { return };
+        if !session.can_sign() {
+            alert(mtm(), "Sign in to archive", "This session is read-only.");
+            return;
+        }
+        let key = item.key();
+        let archive = !item.archived;
+        self.take_out_of_view(&key, |s| {
+            if let Some(i) = s.items.iter_mut().find(|i| i.key() == key) {
+                i.archived = archive;
+            }
+        });
+        spawn(async move {
+            let result = if archive { session.archive_item(&item).await.map(|_| ()) } else { session.unarchive_item(&item).await };
+            post(Msg::Archived { item, archived: archive, result: result.map_err(|e| e.to_string()) });
+        });
+    }
+
+    fn on_archived(&self, item: ReadingItem, archived: bool, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                let title = item.display_title();
+                self.push_undo(UndoAction::Archive { item, was_archived: !archived }, if archived { "Archive" } else { "Unarchive" });
+                let what = if archived { "Archived" } else { "Moved back to your reading list" };
+                self.set_status(&format!("{what}: \u{201C}{title}\u{201D} \u{00B7} \u{2318}Z to undo"));
+                // Pick up the reaction ids (needed to un-archive later).
+                self.reload_local_list();
+            }
+            Err(e) => {
+                let key = item.key();
+                self.take_out_of_view(&key, |s| {
+                    if let Some(i) = s.items.iter_mut().find(|i| i.key() == key) {
+                        i.archived = !archived;
+                    }
+                });
+                alert(mtm(), if archived { "Couldn't archive" } else { "Couldn't unarchive" }, &e);
+            }
+        }
+    }
+
+    /// Records an undoable change with the window's undo manager (Edit → Undo).
+    fn push_undo(&self, action: UndoAction, name: &str) {
+        self.ivars().state.borrow_mut().undo.push(action);
+        self.ui(|ui| {
+            if let Some(manager) = ui.window.undoManager() {
+                unsafe { manager.registerUndoWithTarget_selector_object(self, sel!(undoLastChange:), None) };
+                manager.setActionName(&ns(name));
+            }
+        });
+    }
+
+    fn undo_last_change(&self) {
+        let (action, session) = {
+            let mut state = self.ivars().state.borrow_mut();
+            (state.undo.pop(), state.session.clone())
+        };
+        let (Some(action), Some(session)) = (action, session) else { return };
+        self.set_status("Undoing\u{2026}");
+        spawn(async move {
+            let result = match action {
+                UndoAction::Restore { item, removal } => {
+                    session.restore(&removal).await.map(|_| format!("Restored \u{201C}{}\u{201D}", item.display_title()))
+                }
+                UndoAction::Archive { item, was_archived } => {
+                    // Undo archive = unarchive the *current* reactions (re-read from the store).
+                    let current = session.reading_list_local().await.into_iter().find(|i| i.key() == item.key()).unwrap_or(item.clone());
+                    let r = if was_archived { session.archive_item(&current).await.map(|_| ()) } else { session.unarchive_item(&current).await };
+                    r.map(|_| format!("\u{201C}{}\u{201D} {}", item.display_title(), if was_archived { "archived again" } else { "back in your reading list" }))
+                }
+            };
+            post(Msg::Restored(result.map_err(|e| e.to_string())));
+        });
+    }
+
+    /// Re-reads the list from the store (after a change made here).
+    fn reload_local_list(&self) {
+        let Some(session) = self.ivars().state.borrow().session.clone() else { return };
+        spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await; // nostrdb ingests asynchronously
+            let list = session.reading_list_local().await;
+            post(Msg::List(Ok(list)));
         });
     }
 
@@ -2214,6 +2663,8 @@ const HL_TOGGLE_ITEM: &str = "BorisHighlightToggle";
 const HIDDEN_KEY: &str = "BorisHighlightsHidden";
 const LAST_ITEM_KEY: &str = "BorisLastItem";
 const FILTER_KEY: &str = "BorisFilter";
+/// The filter row's last segment: the Archive.
+const ARCHIVE_SEGMENT: NSInteger = 5;
 
 /// Segment index for a filter: 0 = All, then Category::ALL order.
 fn filter_segment(filter: Option<boris_core::events::Category>) -> NSInteger {
@@ -2430,6 +2881,21 @@ fn prompt_for_key(mtm: MainThreadMarker) -> Option<Keys> {
     }
 }
 
+/// The shareable link for an item (web URL, or a Nostr link for notes/articles).
+fn item_link(item: &ReadingItem) -> String {
+    match &item.target {
+        ItemTarget::Web { url } => url.clone(),
+        ItemTarget::Article { coordinate } => format!("https://read.withboris.com/a/{}", boris_nostr::naddr(coordinate).unwrap_or(coordinate.clone())),
+        ItemTarget::Event { id } => format!("https://njump.me/{}", boris_nostr::nevent(id).unwrap_or(id.clone())),
+    }
+}
+
+fn open_item_in_browser(item: &ReadingItem) {
+    if let Some(u) = NSURL::URLWithString(&ns(&item_link(item))) {
+        NSWorkspace::sharedWorkspace().openURL(&u);
+    }
+}
+
 /// Shows which relays Boris publishes to and reads from, and their state.
 fn show_relay_report(mtm: MainThreadMarker, report: &[boris_nostr::RelayReport]) {
     let config = boris_nostr::relay_config();
@@ -2508,10 +2974,14 @@ fn build_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     add_item(mtm, &file, "Relay Status\u{2026}", Some(sel!(relayStatus:)), "", cmd);
     add_item(mtm, &file, "Open Original", Some(sel!(openOriginal:)), "o", shift_cmd);
     file.addItem(&NSMenuItem::separatorItem(mtm));
-    add_item(mtm, &file, "Remove from Reading List", Some(sel!(deleteBookmark:)), "\u{8}", cmd);
+    add_item(mtm, &file, "Archive", Some(sel!(archiveSelected:)), "a", NSEventModifierFlags::Command | NSEventModifierFlags::Control);
+    add_item(mtm, &file, "Delete", Some(sel!(deleteBookmark:)), "\u{8}", cmd);
     add_item(mtm, &file, "Close Window", Some(sel!(performClose:)), "w", cmd);
 
     let edit = submenu(mtm, &bar, "Edit");
+    add_item(mtm, &edit, "Undo", Some(sel!(undo:)), "z", cmd);
+    add_item(mtm, &edit, "Redo", Some(sel!(redo:)), "z", shift_cmd);
+    edit.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &edit, "Cut", Some(sel!(cut:)), "x", cmd);
     add_item(mtm, &edit, "Copy", Some(sel!(copy:)), "c", cmd);
     add_item(mtm, &edit, "Paste", Some(sel!(paste:)), "v", cmd);

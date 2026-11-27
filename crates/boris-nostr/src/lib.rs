@@ -192,6 +192,9 @@ fn reading_list_filter(me: PublicKey) -> Filter {
         Kind::from(kind::BOOKMARK_SET),
         Kind::from(kind::LEGACY_BOOKMARK_SET),
         Kind::from(kind::DELETION),
+        // Archive state: 📚 reactions to notes (7) and websites (17).
+        Kind::from(kind::REACTION),
+        Kind::from(kind::WEBSITE_REACTION),
     ])
 }
 
@@ -598,6 +601,18 @@ impl Session {
     }
 
     /// NIP-51 private items: a JSON tag array encrypted to self (NIP-44, or legacy NIP-04).
+    /// Encrypts private list items to self, with the scheme the list already uses.
+    fn encrypt_private_tags(&self, tags: &[Vec<String>], legacy_nip04: bool) -> Result<String, SessionError> {
+        let sk = self.signer()?.secret_key();
+        let pk = self.public_key();
+        let json = serde_json::to_string(tags).map_err(err)?;
+        if legacy_nip04 {
+            nostr::nips::nip04::encrypt(sk, &pk, json).map_err(err)
+        } else {
+            nostr::nips::nip44::encrypt(sk, &pk, json, nostr::nips::nip44::Version::V2).map_err(err)
+        }
+    }
+
     fn decrypt_private_tags(&self, content: &str) -> Option<Vec<Vec<String>>> {
         let sk = self.keys.as_ref()?.secret_key();
         let pk = self.public_key();
@@ -956,6 +971,154 @@ impl Session {
     pub async fn delete_web_bookmark(&self, bookmark: &WebBookmark) -> Result<(), SessionError> {
         self.publish(delete_web_bookmark_template(bookmark, now())).await.map(|_| ())
     }
+
+    // -----------------------------------------------------------------------
+    // Removing, restoring and archiving reading-list items
+    // -----------------------------------------------------------------------
+
+    /// The newest version of each of the user's bookmark lists (from the store).
+    async fn my_lists(&self) -> Vec<RawEvent> {
+        let filter = Filter::new()
+            .author(self.pubkey)
+            .kinds([Kind::from(kind::BOOKMARK_LIST), Kind::from(kind::BOOKMARK_SET), Kind::from(kind::LEGACY_BOOKMARK_SET)]);
+        let mut latest: HashMap<(u16, String), RawEvent> = HashMap::new();
+        for ev in self.local(filter).await {
+            let key = (ev.kind, ev.tag("d").unwrap_or_default().to_string());
+            if latest.get(&key).is_none_or(|p| p.created_at < ev.created_at) {
+                latest.insert(key, ev);
+            }
+        }
+        latest.into_values().collect()
+    }
+
+    /// Republishes a list with new public tags / private items (same kind, same d).
+    async fn republish_list(&self, list: &RawEvent, public: Vec<Vec<String>>, private: Option<Vec<Vec<String>>>) -> Result<RawEvent, SessionError> {
+        let content = match private {
+            Some(items) if !items.is_empty() => self.encrypt_private_tags(&items, list.content.contains("?iv="))?,
+            Some(_) => String::new(),
+            None => list.content.clone(),
+        };
+        // Always newer than the version being replaced.
+        let created_at = now().max(list.created_at + 1);
+        self.publish(EventTemplate { kind: list.kind, created_at, tags: public, content }).await
+    }
+
+    /// Removes an item from the reading list. A web bookmark gets a NIP-09
+    /// deletion request; an entry in a bookmark list is removed by
+    /// republishing the list without it (relays always replace the old list).
+    /// The returned [`Removal`] can be [`restore`](Self::restore)d.
+    pub async fn remove_item(&self, item: &ReadingItem) -> Result<Removal, SessionError> {
+        if let Some(b) = &item.web_bookmark {
+            let ev = self.publish(delete_web_bookmark_template(b, now())).await?;
+            return Ok(Removal::WebBookmark { bookmark: b.clone(), deletion: ev.id });
+        }
+        for list in self.my_lists().await {
+            let (public, removed) = boris_core::events::tags_without(&list.tags, &item.target);
+            if !removed.is_empty() {
+                self.republish_list(&list, public, None).await?;
+                return Ok(Removal::ListEntry { list_kind: list.kind, d: list.tag("d").map(str::to_string), entries: removed, private: false });
+            }
+            if list.content.is_empty() {
+                continue;
+            }
+            let Some(items) = self.decrypt_private_tags(&list.content) else { continue };
+            let (kept, removed) = boris_core::events::tags_without(&items, &item.target);
+            if !removed.is_empty() {
+                self.republish_list(&list, list.tags.clone(), Some(kept)).await?;
+                return Ok(Removal::ListEntry { list_kind: list.kind, d: list.tag("d").map(str::to_string), entries: removed, private: true });
+            }
+        }
+        Err(SessionError::Invalid("This item wasn't found in your bookmark lists.".into()))
+    }
+
+    /// Undoes a [`remove_item`](Self::remove_item).
+    pub async fn restore(&self, removal: &Removal) -> Result<(), SessionError> {
+        match removal {
+            Removal::WebBookmark { bookmark: b, .. } => {
+                // A newer bookmark isn't covered by the earlier deletion request.
+                self.save_web_bookmark(&b.url, b.title.as_deref(), Some(&b.description), &b.tags).await.map(|_| ())
+            }
+            Removal::ListEntry { list_kind, d, entries, private } => {
+                let list = self
+                    .my_lists()
+                    .await
+                    .into_iter()
+                    .find(|l| l.kind == *list_kind && l.tag("d").map(str::to_string) == *d)
+                    .ok_or_else(|| SessionError::Invalid("The bookmark list is gone.".into()))?;
+                if *private {
+                    let mut items = self.decrypt_private_tags(&list.content).unwrap_or_default();
+                    items.extend(entries.iter().cloned());
+                    self.republish_list(&list, list.tags.clone(), Some(items)).await.map(|_| ())
+                } else {
+                    let mut tags = list.tags.clone();
+                    tags.extend(entries.iter().cloned());
+                    self.republish_list(&list, tags, None).await.map(|_| ())
+                }
+            }
+        }
+    }
+
+    /// Marks an item as read/finished: a 📚 reaction, like web Boris.
+    /// Returns the reaction's id.
+    pub async fn archive_item(&self, item: &ReadingItem) -> Result<String, SessionError> {
+        use boris_core::events::{event_archive_template, website_archive_template};
+        let template = match &item.target {
+            ItemTarget::Web { url } => website_archive_template(url, now()),
+            ItemTarget::Event { id } => {
+                let ev = self.fetch_event(id, item.relay_hint.as_deref()).await?.ok_or_else(|| SessionError::Invalid("Note not found.".into()))?;
+                let coordinate = LongForm::from_event(&ev).map(|a| a.coordinate());
+                event_archive_template(id, &ev.pubkey, ev.kind, coordinate.as_deref(), now())
+            }
+            ItemTarget::Article { coordinate } => {
+                let a = self.fetch_article(coordinate).await?.ok_or_else(|| SessionError::Invalid("Article not found.".into()))?;
+                event_archive_template(&a.event_id, &a.pubkey, kind::LONG_FORM, Some(coordinate), now())
+            }
+        };
+        Ok(self.publish(template).await?.id)
+    }
+
+    /// Moves an item back from the archive (deletes its 📚 reactions).
+    pub async fn unarchive_item(&self, item: &ReadingItem) -> Result<(), SessionError> {
+        if item.archive_reactions.is_empty() {
+            return Ok(());
+        }
+        let of_kind = if matches!(item.target, ItemTarget::Web { .. }) { kind::WEBSITE_REACTION } else { kind::REACTION };
+        self.publish(boris_core::events::deletion_template(&item.archive_reactions, of_kind, now())).await.map(|_| ())
+    }
+
+    /// After a deletion: how many of the connected write relays still return
+    /// the event (`still`, `asked`). Deletion is a request; this shows what
+    /// relays actually did.
+    pub async fn relays_still_holding(&self, event_id: &str) -> (usize, usize) {
+        use futures::StreamExt;
+        let Ok(id) = EventId::from_hex(event_id) else { return (0, 0) };
+        let relays: Vec<RelayUrl> = self
+            .client
+            .relays()
+            .await
+            .into_iter()
+            .filter(|(_, r)| r.status() == RelayStatus::Connected && r.capabilities().has_write())
+            .map(|(u, _)| u)
+            .collect();
+        let checks = relays.iter().map(|url| async move {
+            let target = ReqTarget::single(url.clone(), vec![Filter::new().id(id)]);
+            match self.client.stream_events(target).timeout(Duration::from_secs(4)).await {
+                Ok(mut stream) => matches!(tokio::time::timeout(Duration::from_secs(4), stream.next()).await, Ok(Some((_, Ok(_))))),
+                Err(_) => false,
+            }
+        });
+        let results = futures::future::join_all(checks).await;
+        (results.iter().filter(|still| **still).count(), relays.len())
+    }
+}
+
+/// What [`Session::remove_item`] did, so it can be undone.
+#[derive(Debug, Clone)]
+pub enum Removal {
+    /// A NIP-09 deletion request was published for this bookmark.
+    WebBookmark { bookmark: WebBookmark, deletion: String },
+    /// These entries were removed from a bookmark list (public or private part).
+    ListEntry { list_kind: u16, d: Option<String>, entries: Vec<Vec<String>>, private: bool },
 }
 
 /// Items searched for and not found, with when (unix secs). Retried after 12h.
@@ -1112,4 +1275,145 @@ pub fn nevent(id: &str) -> Option<String> {
 /// Parses an npub or hex public key.
 pub fn parse_public_key(s: &str) -> Option<PublicKey> {
     PublicKey::parse(s.trim()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    //! Reading-list changes against a real (in-process) relay and a real
+    //! nostrdb store: these rewrite the user's own lists, so they're tested
+    //! end to end, including the encrypted private part.
+    use super::*;
+    use boris_core::events::{ItemTarget, ReadingItem};
+    use nostr_sdk::prelude::MockRelay;
+
+    async fn setup() -> (Session, MockRelay, std::path::PathBuf) {
+        let relay = MockRelay::run().await.unwrap();
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("boris-test-{}-{n}", std::process::id()));
+        let ndb = open_db(&dir);
+        let client = Client::builder().database(ndb.clone().unwrap()).build();
+        client.add_relay(relay.url().await).capabilities(RelayCapabilities::READ | RelayCapabilities::WRITE).await.unwrap();
+        client.connect().and_wait(Duration::from_secs(3)).await;
+        let keys = Keys::generate();
+        let session = Session { client, ndb, user_relays: Default::default(), pubkey: keys.public_key(), keys: Some(keys) };
+        (session, relay, dir)
+    }
+
+    fn item(target: ItemTarget) -> ReadingItem {
+        ReadingItem {
+            target,
+            title: None,
+            description: None,
+            tags: vec![],
+            saved_at: 0,
+            web_bookmark: None,
+            relay_hint: None,
+            missing: false,
+            position: 0,
+            author: None,
+            event_kind: None,
+            archived: false,
+            archive_reactions: vec![],
+        }
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(300)).await; // nostrdb ingests asynchronously
+    }
+
+    async fn latest_list(s: &Session) -> RawEvent {
+        s.my_lists().await.into_iter().find(|l| l.kind == kind::BOOKMARK_LIST).expect("list")
+    }
+
+    fn has(tags: &[Vec<String>], name: &str, value: &str) -> bool {
+        tags.iter().any(|t| t.first().map(String::as_str) == Some(name) && t.get(1).map(String::as_str) == Some(value))
+    }
+
+    #[tokio::test]
+    async fn remove_and_restore_public_and_private_list_entries() {
+        let (s, _relay, dir) = setup().await;
+        let private = s.encrypt_private_tags(&[vec!["e".into(), "bb".repeat(32)]], false).unwrap();
+        s.publish(EventTemplate {
+            kind: kind::BOOKMARK_LIST,
+            created_at: now() - 10,
+            tags: vec![vec!["e".into(), "aa".repeat(32)], vec!["r".into(), "https://x.com/1".into()]],
+            content: private,
+        })
+        .await
+        .unwrap();
+        settle().await;
+
+        // Public entry: removed from the tags; the private part is untouched.
+        let removal = s.remove_item(&item(ItemTarget::Event { id: "aa".repeat(32) })).await.unwrap();
+        settle().await;
+        let list = latest_list(&s).await;
+        assert!(!has(&list.tags, "e", &"aa".repeat(32)));
+        assert!(has(&list.tags, "r", "https://x.com/1"));
+        assert!(has(&s.decrypt_private_tags(&list.content).unwrap(), "e", &"bb".repeat(32)), "private items kept");
+        s.restore(&removal).await.unwrap();
+        settle().await;
+        assert!(has(&latest_list(&s).await.tags, "e", &"aa".repeat(32)), "undo puts it back");
+
+        // Private entry: re-encrypted without it; public tags untouched.
+        let removal = s.remove_item(&item(ItemTarget::Event { id: "bb".repeat(32) })).await.unwrap();
+        assert!(matches!(removal, Removal::ListEntry { private: true, .. }));
+        settle().await;
+        let list = latest_list(&s).await;
+        assert!(s.decrypt_private_tags(&list.content).unwrap_or_default().is_empty());
+        assert!(has(&list.tags, "e", &"aa".repeat(32)) && has(&list.tags, "r", "https://x.com/1"));
+        s.restore(&removal).await.unwrap();
+        settle().await;
+        let list = latest_list(&s).await;
+        assert!(has(&s.decrypt_private_tags(&list.content).unwrap(), "e", &"bb".repeat(32)), "undo restores the private entry");
+
+        // The reading list reflects it all.
+        let reading = s.reading_list_local().await;
+        assert_eq!(reading.len(), 3, "{reading:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn web_bookmarks_delete_restore_archive() {
+        let (s, _relay, dir) = setup().await;
+        s.save_web_bookmark("https://blog.example/post", Some("Post"), None, &[]).await.unwrap();
+        settle().await;
+        let mut list = s.reading_list_local().await;
+        assert_eq!(list.len(), 1);
+
+        // Archive → archived; unarchive → back.
+        s.archive_item(&list[0]).await.unwrap();
+        settle().await;
+        list = s.reading_list_local().await;
+        assert!(list[0].archived);
+        s.unarchive_item(&list[0]).await.unwrap();
+        settle().await;
+        list = s.reading_list_local().await;
+        assert!(!list[0].archived, "{list:?}");
+
+        // Delete → gone from the list; check relays; undo → back.
+        let removal = s.remove_item(&list[0]).await.unwrap();
+        settle().await;
+        assert!(s.reading_list_local().await.is_empty());
+        let Removal::WebBookmark { bookmark, .. } = &removal else { panic!() };
+        let (still, asked) = s.relays_still_holding(&bookmark.event_id).await;
+        assert_eq!(asked, 1);
+        println!("relay still holds the deleted bookmark: {still} of {asked}");
+        tokio::time::sleep(Duration::from_secs(1)).await; // restore must be newer than the deletion
+        s.restore(&removal).await.unwrap();
+        settle().await;
+        assert_eq!(s.reading_list_local().await.len(), 1, "undo restores it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A `boris://a/<naddr>` target: kind 30023 only. Returns the article target
+/// and the naddr's first relay hint.
+pub fn resolve_naddr(naddr: &str) -> Option<(ItemTarget, Option<String>)> {
+    let c = Nip19Coordinate::from_bech32(naddr).ok()?;
+    if c.kind != Kind::LongFormTextNote {
+        return None;
+    }
+    let coordinate = format!("{}:{}:{}", kind::LONG_FORM, c.public_key.to_hex(), c.identifier);
+    Some((ItemTarget::Article { coordinate }, c.relays.first().map(|r| r.to_string())))
 }

@@ -43,6 +43,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.news</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>com.withboris.native</string>
+      <key>CFBundleURLSchemes</key><array><string>boris</string></array>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST
