@@ -71,26 +71,6 @@ generic filter.
 `cargo run -p boris-nostr --example bench -- <npub> /tmp/db` times startup and
 note opening; run it twice to compare a cold and a warm store.
 
-### Audio
-
-`<audio>` elements in articles (and audio files linked from notes) become an
-inline player card. Decoding is in Rust (Symphonia via rodio) — Ogg Vorbis,
-MP3, AAC/M4A, FLAC, WAV — so formats macOS can't play natively (Ogg) work.
-Files are downloaded once into `…/audio`, then played from disk. Playback
-continues while reading other items; ⌥⌘P plays/pauses.
-
-### The reader pipeline
-
-Every article (web page or NIP-23 long-form) becomes a `Document`, a tree of
-blocks with inline spans. `Document::layout()` flattens it into **one canonical
-string plus formatting ranges**. The AppKit renderer only applies attributes to
-ranges, and highlight anchoring (`boris_core::anchor::find_quote`) searches the
-same string. So highlight positions are pure, tested Rust, independent of the
-UI, and a different renderer (e.g. GPUI) could reuse everything above it.
-
-Anchoring tolerates whitespace, curly/straight quotes, dashes and case, and uses
-a highlight's `context` tag to pick the right occurrence of a repeated phrase.
-
 ## Build & run
 
 ```sh
@@ -110,13 +90,7 @@ an event signed by the extension code, which the Rust interop test parses.
 ### Relays
 
 `relays.json` (repo root) is shared by the app and the extension, so they
-can't drift apart:
-
-- **write** — open relays bookmarks, highlights and deletions are published to
-  (plus the user's own NIP-65 write relays). The app reads from them too.
-- **indexers** — profiles and relay lists only (read-only).
-- **search** — extra places to look up notes by id (read-only; paid-to-write
-  relays are fine here).
+can't drift apart; however relays are configurable.
 
 In the app, write relays have READ+WRITE capability and everything else is
 READ-only, so writes never go to indexers or paid relays. The user's own
@@ -126,19 +100,8 @@ articles) are read-only.
 **When the app fetches:** at launch (local list instantly, then a progressive
 sync), continuously via a live subscription to the user's bookmark events
 (so links saved in the extension appear within seconds), after waking from
-sleep, every 15 minutes as a safety net, and on ⌘R.
-
-**Relay settings** (⌘, or File → Relays…) are Boris-only: they never publish
-a relay list (kind 10002). Each relay can be switched off, or read/write
-toggled; relays can be added, removed one at a time or all at once, and the
-defaults restored. Relay hints and other authors' relays are used read-only,
-for that one lookup, and dropped after 5 idle minutes.
-
-**Explore** (the screen Boris opens to; ✨ next to the sidebar button, or ⇧⌘E) is a feed of the newest 1,000
-highlights from your read relays, in three levels: yours (cyan), people you
-follow (orange) and everyone else (purple). "Trusted" limits everyone else to
-authors the WoT relays (`wot.dergigi.com`, `wot.rejecttheframe.xyz`) carry;
-if both are unreachable, people followed by people you follow count instead.
+sleep, every 15 minutes as a safety net, and on ⌘R. File → Relay Status…
+shows every relay's role and connection state.
 
 ### Browser extension on LibreWolf / Firefox
 
@@ -147,41 +110,14 @@ otherwise:
 
 1. `about:config` → `xpinstall.signatures.required` → `false`
 2. `about:addons` → ⚙︎ → Install Add-on From File… → `extension/dist/boris-save-firefox.xpi`
-3. The options page opens: paste your nsec (or ncryptsec) and choose a passphrase.
+3. The options page opens: paste your nsec and choose a passphrase.
 4. Shortcut: ⌥⇧B (change at `about:addons` → ⚙︎ → Manage Extension Shortcuts).
-
-### Development switches
-
-| Env var | Effect |
-|---|---|
-| `BORIS_READONLY_NPUB=npub1…` | Browse any account read-only, without a key |
-| `BORIS_DEV_SELECT=N` | Open row N when the list loads |
-| `BORIS_DEV_SNAPSHOT=/tmp/x` | Write window PNGs (`/tmp/x-0.png` …) at 6s/14s/24s |
-| `BORIS_DEBUG=1` | Log relay query counts and timings |
-| `BORIS_DEV_FEED_SHOW=1111` | Explore levels for this run: mine, following, everyone, trusted |
-| `BORIS_DEV_FEED_OPEN=N` | Open Explore card N at the first snapshot |
-| `BORIS_DEV_RELAYS=1` | Open and snapshot the Relays window |
-| `BORIS_DEV_MINE_COLOR=cyan\|teal\|#rrggbb` | Try another colour for your highlights |
-
-Unsigned rebuilds change the binary's signature, so macOS may ask once per
-build to let Boris read its Keychain item. A Developer ID build only asks once.
 
 ## Shortcuts
 
-⇧⌘E Explore · ⌘, relays · ⌃⌘H cycle highlight display · ⌘N save link · ⌘L light/dark · ⌥⌘P play/pause audio · ⌘R refresh · ⇧⌘O open original · ⌘⌫ remove ·
+⌘N save link · ⌘L light/dark · ⌥⌘P play/pause audio · ⌘R refresh · ⇧⌘O open original · ⌘⌫ remove ·
 ⌘F find · ⌘+ / ⌘- / ⌘0 text size · ⌃⌘S sidebar · ⌥⌘I highlights panel
 
 The toolbar has buttons for the sidebar (left), light/dark, and the highlights
 panel (right). The light/dark choice is remembered; until one is made, Boris
 follows the system appearance.
-
-## Status
-
-Done: reading list (web bookmarks + NIP-51 lists, private items, deletions,
-offline cache), reader for web and long-form with images, highlights created,
-shown and anchored (yours / people you follow), Explore highlight feed with
-web-of-trust filter, archive, relay settings, save and remove links,
-extension with shortcut, right-click save and Undo.
-
-Next: Amber via nostrconnect, settings sync (NIP-78),
-text-to-speech, removing NIP-51 list items, Firefox/Safari extension builds.
