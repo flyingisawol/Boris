@@ -1,8 +1,10 @@
 # Boris for macOS (native, Rust)
 
-A native macOS reader for your Nostr reading list, plus a browser extension
-that saves links to it. Compatible with web Boris (read.withboris.com): same
-event kinds and tags, so all three see the same list and highlights.
+A native macOS nostr reader, plus a browser extension
+that turns any link into a nostr bookmark and is then easily readable from Boris. Compatible with web Boris (read.withboris.com): same event kinds and tags, so all three see the same list and highlights.
+
+h/t Gigi for the seed:
+https://github.com/nostr-reader/boris
 
 ## Layout
 
