@@ -291,6 +291,8 @@ struct Current {
     fade_token: u64,
     /// Inline audio players in the reader.
     audio_cards: Vec<AudioCard>,
+    /// Highlights opened by link (kept even if their author isn't followed).
+    pinned: Vec<Highlight>,
 }
 
 /// An inline audio player laid over its placeholder in the reader text.
@@ -1314,7 +1316,9 @@ impl Controller {
                     if state.gen != gen {
                         return;
                     }
-                    if let Some(hs) = state.current.as_mut().map(|c| c.highlights.get_or_insert_with(Vec::new)) {
+                    if let Some(cur) = state.current.as_mut() {
+                        cur.pinned.push(highlight.clone());
+                        let hs = cur.highlights.get_or_insert_with(Vec::new);
                         if !hs.iter().any(|h| h.event_id == highlight.event_id) {
                             hs.push(highlight);
                         }
@@ -1334,6 +1338,11 @@ impl Controller {
                         let mut list = list;
                         if let Some(old) = &cur.highlights {
                             list.extend(old.iter().filter(|h| h.event_id.starts_with("pending-")).cloned());
+                        }
+                        for p in &cur.pinned {
+                            if !list.iter().any(|h| h.event_id == p.event_id) {
+                                list.push(p.clone());
+                            }
                         }
                         cur.highlights = Some(list);
                     }
@@ -1628,7 +1637,7 @@ impl Controller {
         let (item, gen, session, library) = {
             let mut state = self.ivars().state.borrow_mut();
             state.gen += 1;
-            state.current = Some(Current { item: item.clone(), doc: None, rendered: None, highlights: None, anchors: vec![], highlight_target: None, source_author: None, focused: None, focus_strength: 0.0, fade_token: 0, audio_cards: vec![] });
+            state.current = Some(Current { item: item.clone(), doc: None, rendered: None, highlights: None, anchors: vec![], highlight_target: None, source_author: None, focused: None, focus_strength: 0.0, fade_token: 0, audio_cards: vec![], pinned: vec![] });
             (item, state.gen, state.session.clone(), state.library.clone())
         };
         let (Some(session), Some(library)) = (session, library) else {
@@ -2339,7 +2348,7 @@ impl Controller {
             append(&text, "\u{258D} ", &NSFont::systemFontOfSize(14.0), &level, None);
             let quote_color = if focused.as_deref() == Some(h.event_id.as_str()) { NSColor::labelColor() } else { NSColor::secondaryLabelColor() };
             append(&text, &quote, &render::body_font(14.0), &quote_color, link.as_deref());
-            let who = if mine { "You" } else { "Nostrverse" };
+            let who = if mine { "You" } else { "Following" };
             let date = chrono::DateTime::from_timestamp(h.created_at, 0).map(|d| d.format("%b %-d, %Y").to_string()).unwrap_or_default();
             let note = if link.is_none() { " · not found in this version" } else { "" };
             let mut meta = format!("{who} · {date}{note}\n");

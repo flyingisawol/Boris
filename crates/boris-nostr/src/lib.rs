@@ -195,6 +195,8 @@ fn reading_list_filter(me: PublicKey) -> Filter {
         // Archive state: 📚 reactions to notes (7) and websites (17).
         Kind::from(kind::REACTION),
         Kind::from(kind::WEBSITE_REACTION),
+        // Follow list: highlights are shown from the user and people they follow.
+        Kind::ContactList,
     ])
 }
 
@@ -860,12 +862,28 @@ impl Session {
     }
 
     /// Highlights already stored locally (instant).
+    /// The user plus everyone they follow (latest kind 3 in the store).
+    /// Highlights are only shown from these authors.
+    pub async fn circle(&self) -> Vec<PublicKey> {
+        let lists = self.local(Filter::new().author(self.pubkey).kind(Kind::ContactList)).await;
+        let mut out: HashSet<PublicKey> = lists
+            .iter()
+            .max_by_key(|e| e.created_at)
+            .map(|e| e.tags_named("p").filter_map(|t| t.first()).filter_map(|pk| PublicKey::from_hex(pk).ok()).collect())
+            .unwrap_or_default();
+        out.insert(self.pubkey);
+        out.into_iter().collect()
+    }
+
+    /// Stored highlights of an item, by the user and people they follow.
     pub async fn highlights_local(&self, target: &ItemTarget) -> Vec<Highlight> {
+        let circle = self.circle().await;
         let events = match target {
             ItemTarget::Event { id } => self.local_referencing(kind::HIGHLIGHT, id),
-            _ => self.local(highlight_filter(target)).await,
+            _ => self.local(highlight_filter(target).authors(circle.clone())).await,
         };
-        events.iter().filter_map(Highlight::from_event).collect()
+        let allowed: HashSet<String> = circle.iter().map(|pk| pk.to_hex()).collect();
+        events.iter().filter(|e| allowed.contains(&e.pubkey)).filter_map(Highlight::from_event).collect()
     }
 
     /// Stored events of `kind` with an `e` tag pointing at `id`.
@@ -889,7 +907,8 @@ impl Session {
 
     /// Highlights refreshed from relays (merged with what's stored).
     pub async fn highlights_for(&self, target: &ItemTarget) -> Result<Vec<Highlight>, SessionError> {
-        self.fetch(highlight_filter(target)).await?;
+        // Only ask relays for highlights by the user and people they follow.
+        self.fetch(highlight_filter(target).authors(self.circle().await)).await?;
         Ok(self.highlights_local(target).await)
     }
 
