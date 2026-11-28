@@ -1,5 +1,4 @@
-# Boris 
-## Native macOS Nostr Reader.
+# Boris - Your Native macOS Nostr Reader
 
 A native macOS nostr reader, plus a browser extension
 that turns any link into a nostr bookmark and is then easily readable from Boris. Compatible with web Boris (read.withboris.com): same event kinds and tags, so all three see the same list and highlights.
@@ -7,18 +6,18 @@ that turns any link into a nostr bookmark and is then easily readable from Boris
 h/t **Gigi** for the seed:
 https://github.com/nostr-reader/boris
 
-# Fastest way to get started?
+### Fastest way to get started?
 
 Download the binary from the [release](https://github.com/flyingisawol/Boris/releases/tag/v0.1.0) page.
 
-# Sign-in
+### Sign-in
 
 Your `nsec` is stored in the macOS login Keychain (service `com.withboris.native`). It never leaves the machine.
 
 The extension has its own copy of the key, encrypted with a passphrase
 (NIP-49) and unlocked once per browser session (`chrome.storage.session`, memory only).
 
-# Browser extension on LibreWolf / Firefox
+### Browser extension on LibreWolf / Firefox
 
 LibreWolf (like Firefox) only installs signed add-ons permanently unless told
 otherwise:
@@ -28,7 +27,7 @@ otherwise:
 3. The options page opens: paste your nsec and choose a passphrase.
 4. Shortcut: ⌥⇧B (change at `about:addons` → ⚙︎ → Manage Extension Shortcuts).
 
-# Browser extension on Chrome / Brave / Edge / Arc
+### Browser extension on Chrome / Brave / Edge / Arc
 
 Chromium browsers only install store extensions directly, so load it unpacked:
 
@@ -41,7 +40,7 @@ Chromium browsers only install store extensions directly, so load it unpacked:
 
 Same code as the Firefox build, publishing to the same relays.
 
-# Shortcuts
+### Shortcuts
 
 ⌘N save link · ⌘L light/dark · ⌥⌘P play/pause audio · ⌘R refresh · ⇧⌘O open original · ⌘⌫ remove ·
 ⌘F find · ⌘+ / ⌘- / ⌘0 text size · ⌃⌘S sidebar · ⌥⌘I highlights panel
@@ -50,7 +49,7 @@ The toolbar has buttons for the sidebar (left), light/dark, and the highlights
 panel (right). The light/dark choice is remembered; until one is made, Boris
 follows the system appearance.
 
-# Relays
+### Relays
 
 `relays.json` (repo root) is shared by the app and the extension, so they
 can't drift apart; however relays are configurable.
@@ -66,7 +65,7 @@ sync), continuously via a live subscription to the user's bookmark events
 sleep, every 15 minutes as a safety net, and on ⌘R. File → Relay Status…
 shows every relay's role and connection state.
 
-# Events
+### Events
 
 | Kind  | Use |
 |-------|-----|
@@ -77,7 +76,7 @@ shows every relay's role and connection state.
 | 5     | Deletions (NIP-09): removing a bookmark, or Undo in the extension |
 | 10002 | Relay lists (NIP-65): your relays, plus authors' relays when fetching their articles |
 
-# Layout
+### Layout
 
 ```
 crates/
@@ -89,7 +88,7 @@ extension/       Chromium MV3 extension: ⌥⇧B saves the current tab as a kind
 scripts/bundle.sh  Builds target/Boris.app.
 ```
 
-# Local-first storage
+### Local-first storage
 
 Every event received from any relay is written to a local **nostrdb** store
 (`~/Library/Application Support/com.withboris.native/nostrdb`). Reads go to
