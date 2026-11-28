@@ -119,7 +119,7 @@ impl Library {
         let mut source_author: Option<String> = None;
         let doc = match &item.target {
             ItemTarget::Web { url } => self.reader.read_url(url).await.map_err(|e| e.to_string())?,
-            ItemTarget::Article { coordinate } => match session.fetch_article(coordinate).await {
+            ItemTarget::Article { coordinate } => match session.fetch_article(coordinate, item.relay_hint.as_deref()).await {
                 Ok(Some(article)) => {
                     source_author = Some(article.pubkey.clone());
                     long_form_document(&article)

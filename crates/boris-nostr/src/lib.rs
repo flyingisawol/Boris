@@ -10,10 +10,10 @@
 //! nostrdb (GPL-3.0) for nostr-lmdb (MIT) is a one-line change in [`open_db`].
 
 pub mod keychain;
-pub mod primal;
+pub mod relays;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,9 @@ pub struct RelayReport {
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Stop early once no new events have arrived for this long.
 const SETTLE: Duration = Duration::from_millis(800);
+/// The live subscription's filter (set when watching starts).
+static LIVE_FILTER: std::sync::Mutex<Option<Filter>> = std::sync::Mutex::new(None);
+
 /// After the first relay connects, how long to wait for the others.
 const STRAGGLER_WAIT: Duration = Duration::from_millis(1200);
 /// How long a query waits for a first relay connection.
@@ -152,6 +155,48 @@ fn open_db(dir: &Path) -> Option<nostr_ndb::NdbDatabase> {
     }
 }
 
+/// The user's relay settings (Boris-only) and where they're saved.
+static SETTINGS: std::sync::Mutex<Option<(PathBuf, relays::RelaySettings)>> = std::sync::Mutex::new(None);
+
+/// Temporary read-only relays (hints, authors' outbox relays) → last use.
+/// They're asked only for specific events, never written to, kept out of
+/// general queries and the live subscription, and dropped when idle.
+static TEMP: std::sync::Mutex<Option<HashMap<String, Instant>>> = std::sync::Mutex::new(None);
+const TEMP_IDLE: Duration = Duration::from_secs(5 * 60);
+
+fn is_temp(url: &RelayUrl) -> bool {
+    TEMP.lock().ok().and_then(|t| t.as_ref().map(|m| m.contains_key(&url.to_string()))).unwrap_or(false)
+}
+
+fn touch_temp(url: &RelayUrl) {
+    if let Ok(mut t) = TEMP.lock() {
+        t.get_or_insert_with(HashMap::new).insert(url.to_string(), Instant::now());
+    }
+}
+
+/// A copy of the current relay settings.
+pub fn relay_settings() -> relays::RelaySettings {
+    SETTINGS.lock().ok().and_then(|s| s.as_ref().map(|(_, r)| r.clone())).unwrap_or_else(relays::RelaySettings::defaults)
+}
+
+fn modify_settings<R>(f: impl FnOnce(&mut relays::RelaySettings) -> R) -> R {
+    let mut guard = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let (dir, settings) = guard.get_or_insert_with(|| (PathBuf::new(), relays::RelaySettings::defaults()));
+    let out = f(settings);
+    if !dir.as_os_str().is_empty() {
+        settings.save(dir);
+    }
+    out
+}
+
+fn caps(read: bool, write: bool) -> RelayCapabilities {
+    match (read, write) {
+        (true, true) => RelayCapabilities::READ | RelayCapabilities::WRITE,
+        (false, true) => RelayCapabilities::WRITE,
+        _ => RelayCapabilities::READ,
+    }
+}
+
 static POOL: tokio::sync::OnceCell<(Client, Option<nostr_ndb::NdbDatabase>)> = tokio::sync::OnceCell::const_new();
 
 /// Opens the store and starts connecting to relays — before anyone has
@@ -166,18 +211,40 @@ pub async fn preconnect(data_dir: &Path) -> (Client, Option<nostr_ndb::NdbDataba
             Some(db) => Client::builder().database(db).build(),
             None => Client::new(),
         };
-        // Roles: the shared write set publishes and reads; indexers and search
-        // relays are read-only (they'd reject or charge for our writes). All
-        // connect in parallel from the start.
-        let config = relay_config();
-        for url in &config.write {
-            let _ = client.add_relay(url.as_str()).capabilities(RelayCapabilities::READ | RelayCapabilities::WRITE).await;
+        // The user's relay settings (Boris's defaults until they edit them),
+        // each relay with its read/write role. All connect in parallel.
+        let dir = data_dir.parent().map(Path::to_path_buf).unwrap_or_default();
+        let settings = relays::RelaySettings::load(&dir);
+        for r in settings.relays.iter().filter(|r| r.active()) {
+            let _ = client.add_relay(r.url.as_str()).capabilities(caps(r.read, r.write)).await;
         }
-        for url in config.indexers.iter().chain(&config.search) {
-            let _ = client.add_relay(url.as_str()).capabilities(RelayCapabilities::READ).await;
+        if let Ok(mut s) = SETTINGS.lock() {
+            *s = Some((dir, settings));
         }
         client.connect().await; // non-blocking
-        tokio::spawn(primal::warm_up());
+        // Drop temporary relays that have been idle.
+        let janitor = client.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let idle: Vec<String> = TEMP
+                    .lock()
+                    .ok()
+                    .and_then(|mut t| {
+                        let m = t.as_mut()?;
+                        let idle: Vec<String> = m.iter().filter(|(_, at)| at.elapsed() > TEMP_IDLE).map(|(u, _)| u.clone()).collect();
+                        for u in &idle {
+                            m.remove(u);
+                        }
+                        Some(idle)
+                    })
+                    .unwrap_or_default();
+                for url in idle {
+                    let _ = janitor.remove_relay(url.as_str()).force().await;
+                    log(|| format!("dropped idle temporary relay {url}"));
+                }
+            }
+        });
         log(|| format!("pool started in {:.1}ms", t.elapsed().as_secs_f64() * 1000.0));
         (client, ndb)
     })
@@ -278,11 +345,14 @@ impl Session {
         let mut first_connected: Option<Instant> = None;
         loop {
             let relays = self.client.relays().await;
-            let connected: Vec<RelayUrl> =
-                relays.iter().filter(|(_, r)| r.status() == RelayStatus::Connected).map(|(u, _)| u.clone()).collect();
+            let connected: Vec<RelayUrl> = relays
+                .iter()
+                .filter(|(u, r)| r.status() == RelayStatus::Connected && r.capabilities().has_read() && !is_temp(u))
+                .map(|(u, _)| u.clone())
+                .collect();
             let pending = relays
-                .values()
-                .filter(|r| matches!(r.status(), RelayStatus::Initialized | RelayStatus::Pending | RelayStatus::Connecting))
+                .iter()
+                .filter(|(u, r)| !is_temp(u) && matches!(r.status(), RelayStatus::Initialized | RelayStatus::Pending | RelayStatus::Connecting))
                 .count();
             if !connected.is_empty() {
                 let first = *first_connected.get_or_insert_with(Instant::now);
@@ -326,15 +396,29 @@ impl Session {
             if now.is_empty() { self.connected_relays(CONNECT_WAIT).await } else { now }
         };
         debug(|| format!("  relays ready after {:.2}s ({} connected)", start.elapsed().as_secs_f64(), targets.len()));
-        // Extra relays (hints): add and connect them all at once, briefly.
-        let new: Vec<RelayUrl> = extra.iter().filter_map(|u| RelayUrl::parse(u).ok()).filter(|u| !targets.contains(u)).collect();
-        if !new.is_empty() {
-            for u in &new {
-                let _ = self.client.add_relay(u).await;
+        // Extra relays (hints, authors' relays): asked for this query only.
+        // Ones not already in the pool join as temporary, READ-only relays.
+        // Relays the user switched off stay off, even when hinted.
+        let settings = relay_settings();
+        let extra: Vec<RelayUrl> = extra
+            .iter()
+            .filter(|u| settings.get(u).is_none_or(|r| r.enabled))
+            .filter_map(|u| RelayUrl::parse(u).ok())
+            .filter(|u| !targets.contains(u))
+            .collect();
+        if !extra.is_empty() {
+            let pool = self.client.relays().await;
+            for u in &extra {
+                if !pool.contains_key(u) {
+                    let _ = self.client.add_relay(u).capabilities(RelayCapabilities::READ).await;
+                    touch_temp(u);
+                } else if is_temp(u) {
+                    touch_temp(u);
+                }
             }
-            let connects = new.iter().map(|u| self.client.try_connect_relay(u, Duration::from_millis(1500)));
+            let connects = extra.iter().map(|u| self.client.try_connect_relay(u, Duration::from_millis(1500)));
             futures::future::join_all(connects).await;
-            targets.extend(new);
+            targets.extend(extra);
         }
 
         if targets.is_empty() {
@@ -373,9 +457,8 @@ impl Session {
         *self.user_relays.get_or_init(|| self.add_relays_of(self.public_key(), true)).await
     }
 
-    /// Outbox model: adds `author`'s NIP-65 relays (write relays, or all if
-    /// `all`). Returns true if any relay was new.
-    async fn add_relays_of(&self, author: PublicKey, all: bool) -> bool {
+    /// An author's NIP-65 relay list as (url, marker), local store first.
+    async fn relay_list_of(&self, author: PublicKey) -> Vec<(String, Option<String>)> {
         let t = Instant::now();
         let filter = Filter::new().author(author).kind(Kind::RelayList).limit(1);
         let mut events = self.local(filter.clone()).await;
@@ -385,35 +468,83 @@ impl Session {
             events = self.fetch_now(filter, &[]).await.unwrap_or_default();
         }
         log(|| format!("relay list for {}: {} found in {:.2}s", &author.to_hex()[..8], events.len(), t.elapsed().as_secs_f64()));
-        let Some(latest) = events.iter().max_by_key(|e| e.created_at) else { return false };
-        let mut added = Vec::new();
-        for t in latest.tags_named("r") {
-            let marker = t.get(1).map(String::as_str);
-            if !all && marker == Some("read") {
-                continue;
-            }
-            // The user's own write (or unmarked) relays publish and read; their
-            // read-only relays and other authors' relays are read-only for us.
-            let caps = if all && marker != Some("read") {
-                RelayCapabilities::READ | RelayCapabilities::WRITE
-            } else {
-                RelayCapabilities::READ
-            };
-            if let Some(url) = t.first().filter(|u| u.starts_with("wss://")) {
-                if self.client.add_relay(url.as_str()).capabilities(caps).await.unwrap_or(false) {
-                    added.push(url.clone());
-                }
-            }
-        }
-        if added.is_empty() {
+        let Some(latest) = events.iter().max_by_key(|e| e.created_at) else { return Vec::new() };
+        latest
+            .tags_named("r")
+            .filter_map(|t| Some((t.first()?.clone(), t.get(1).cloned())))
+            .filter(|(u, _)| u.starts_with("wss://") || u.starts_with("ws://"))
+            .collect()
+    }
+
+    /// The user's own published relays join the settings (unless removed)
+    /// and the pool. Returns true if any relay was new.
+    async fn add_relays_of(&self, author: PublicKey, _all: bool) -> bool {
+        let entries = self.relay_list_of(author).await;
+        if !modify_settings(|s| s.merge_your_list(&entries)) {
             return false;
         }
-        self.client.connect().await;
-        // Give the new relays a moment, without waiting on the slow ones.
-        for url in &added {
-            let _ = self.client.try_connect_relay(url.as_str(), Duration::from_millis(1500)).await;
-        }
+        self.apply_relay_settings().await;
         true
+    }
+
+    /// Outbox model: an author's write relays, to ask (as temporary relays)
+    /// for their events.
+    async fn author_write_relays(&self, author: PublicKey) -> Vec<String> {
+        self.relay_list_of(author).await.into_iter().filter(|(_, m)| m.as_deref() != Some("read")).map(|(u, _)| u).take(4).collect()
+    }
+
+    /// Brings the pool in line with the relay settings: adds, removes and
+    /// re-roles relays, then re-sends the live subscription.
+    pub async fn apply_relay_settings(&self) {
+        let settings = relay_settings();
+        let wanted: HashMap<String, RelayCapabilities> = settings
+            .relays
+            .iter()
+            .filter(|r| r.active())
+            .filter_map(|r| Some((RelayUrl::parse(&r.url).ok()?.to_string(), caps(r.read, r.write))))
+            .collect();
+        let pool = self.client.relays().await;
+        for (url, relay) in &pool {
+            if is_temp(url) {
+                continue;
+            }
+            match wanted.get(&url.to_string()) {
+                None => {
+                    let _ = self.client.remove_relay(url).force().await;
+                }
+                Some(c) if relay.capabilities().has_read() != c.can_read() || relay.capabilities().has_write() != c.can_write() => {
+                    let _ = self.client.remove_relay(url).force().await;
+                    let _ = self.client.add_relay(url).capabilities(*c).await;
+                }
+                _ => {}
+            }
+        }
+        for (url, c) in &wanted {
+            if !pool.keys().any(|u| u.to_string() == *url) {
+                let _ = self.client.add_relay(url.as_str()).capabilities(*c).await;
+            }
+        }
+        self.client.connect().await;
+        self.resubscribe().await;
+    }
+
+    /// Edits the relay settings (saved locally, never published) and applies them.
+    pub async fn edit_relay_settings(&self, f: impl FnOnce(&mut relays::RelaySettings)) {
+        modify_settings(f);
+        self.apply_relay_settings().await;
+    }
+
+    /// A relay hint for events by `author`: their first write relay (from
+    /// their relay list in the store), or for the user, their first write relay.
+    pub async fn hint_for_author(&self, author: &str) -> Option<String> {
+        if author == self.pubkey.to_hex() {
+            return relay_settings().write_relays().into_iter().next();
+        }
+        let pk = PublicKey::from_hex(author).ok()?;
+        let filter = Filter::new().author(pk).kind(Kind::RelayList).limit(1);
+        let ev = self.local(filter).await.into_iter().max_by_key(|e| e.created_at)?;
+        let hint = ev.tags_named("r").find(|t| t.get(1).map(String::as_str) != Some("read")).and_then(|t| t.first().cloned());
+        hint
     }
 
     async fn publish(&self, template: EventTemplate) -> Result<RawEvent, SessionError> {
@@ -490,7 +621,7 @@ impl Session {
                 pending_deadline = Some(Instant::now() + Duration::from_secs(3));
             }
             let mut pending = 0;
-            for (url, relay) in &relays {
+            for (url, relay) in relays.iter().filter(|(u, r)| !is_temp(u) && r.capabilities().has_read()) {
                 match relay.status() {
                     RelayStatus::Connected if !asked.contains(url) => {
                         asked.insert(url.clone());
@@ -543,6 +674,7 @@ impl Session {
             .relays()
             .await
             .into_iter()
+            .filter(|(url, _)| !is_temp(url))
             .map(|(url, r)| {
                 let caps = r.capabilities();
                 RelayReport {
@@ -558,6 +690,23 @@ impl Session {
         out
     }
 
+    /// (Re)sends the live subscription to the current non-temporary read relays.
+    async fn resubscribe(&self) -> bool {
+        let Some(filter) = LIVE_FILTER.lock().ok().and_then(|f| f.clone()) else { return false };
+        let id = SubscriptionId::new("boris-live");
+        let relays: Vec<RelayUrl> = self
+            .client
+            .relays()
+            .await
+            .into_iter()
+            .filter(|(u, r)| !is_temp(u) && r.capabilities().has_read())
+            .map(|(u, _)| u)
+            .collect();
+        let _ = self.client.unsubscribe(&id).await;
+        let target = ReqTarget::manual(relays.into_iter().map(|u| (u, vec![filter.clone()])));
+        self.client.subscribe(target).with_id(id).await.is_ok()
+    }
+
     /// Live updates: subscribes to the user's bookmark events from now on
     /// (saved from the browser extension, another client, …) and calls
     /// `on_change` shortly after each arrives (events are in the store by then).
@@ -569,13 +718,14 @@ impl Session {
         use futures::StreamExt;
         let filter = reading_list_filter(self.pubkey).since(Timestamp::now());
         let mut notifications = self.client.notifications();
-        let id = match self.client.subscribe(filter).await {
-            Ok(out) => out.value.clone(),
-            Err(e) => {
-                log(|| format!("live updates unavailable: {e}"));
-                return;
-            }
-        };
+        let id = SubscriptionId::new("boris-live");
+        if let Ok(mut f) = LIVE_FILTER.lock() {
+            *f = Some(filter);
+        }
+        if !self.resubscribe().await {
+            log(|| "live updates unavailable".into());
+            return;
+        }
         log(|| "live updates: watching for new bookmarks".into());
         while let Some(n) = notifications.next().await {
             match n {
@@ -710,18 +860,7 @@ impl Session {
             };
             tokio::join!(notes, articles);
         };
-        // Visible notes the relays haven't produced within 250ms are also
-        // asked of Primal's cache, in parallel (results are signature-checked).
-        let primal = async {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let present: HashSet<String> = self.local(Filter::new().ids(ids.clone())).await.into_iter().map(|e| e.id).collect();
-            let still: Vec<EventId> = ids.iter().filter(|id| !present.contains(&id.to_hex())).copied().collect();
-            self.from_primal(still).await
-        };
-        let (_, from_primal) = tokio::join!(relays, primal);
-        if from_primal > 0 {
-            tokio::time::sleep(Duration::from_millis(100)).await; // nostrdb ingests asynchronously
-        }
+        relays.await;
         self.resolve_titles_local(list).await;
         log(|| format!("visible titles ready in {:.2}s", t.elapsed().as_secs_f64()));
     }
@@ -757,12 +896,6 @@ impl Session {
         let network_ok = !self.connected_relays(Duration::ZERO).await.is_empty();
         tokio::join!(notes, articles);
         self.resolve_titles_local(list).await;
-        let still: Vec<EventId> = unresolved(&list.iter().filter(|i| !i.missing).cloned().collect::<Vec<_>>()).0;
-        if self.from_primal(still).await > 0 {
-            // nostrdb ingests asynchronously; give it a moment before reading back.
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            self.resolve_titles_local(list).await;
-        }
         if network_ok {
             let mut misses = misses;
             for item in list.iter_mut() {
@@ -800,21 +933,6 @@ impl Session {
         }
     }
 
-    /// Last resort for notes no relay returned: Primal's cache. Verified
-    /// events are written to the local store like any relay event.
-    async fn from_primal(&self, ids: Vec<EventId>) -> usize {
-        if ids.is_empty() {
-            return 0;
-        }
-        let t = Instant::now();
-        let events = primal::events_by_id(&ids, Duration::from_secs(6)).await;
-        for ev in &events {
-            let _ = self.client.database().save_event(ev).await;
-        }
-        log(|| format!("primal cache: {}/{} events in {:.2}s", events.len(), ids.len(), t.elapsed().as_secs_f64()));
-        events.len()
-    }
-
     fn misses_path(&self) -> std::path::PathBuf {
         let home = std::env::var_os("HOME").unwrap_or_default();
         Path::new(&home).join("Library/Application Support/com.withboris.native/missing-v2.json")
@@ -837,27 +955,24 @@ impl Session {
             return Ok(Some(ev));
         }
         // The user's relays may have just been added: one more try.
-        if let Some(ev) = self.fetch(filter.clone()).await?.into_iter().next() {
-            return Ok(Some(ev));
-        }
-        if self.from_primal(vec![eid]).await > 0 {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            return Ok(self.local(filter).await.into_iter().next());
-        }
-        Ok(None)
+        Ok(self.fetch(filter).await?.into_iter().next())
     }
 
     /// A long-form article: local store first, then relays, then the
     /// author's own relays (outbox).
-    pub async fn fetch_article(&self, coordinate: &str) -> Result<Option<LongForm>, SessionError> {
+    pub async fn fetch_article(&self, coordinate: &str, relay_hint: Option<&str>) -> Result<Option<LongForm>, SessionError> {
         let (pk, filter) = article_filter(coordinate).ok_or_else(|| SessionError::Invalid(coordinate.into()))?;
         if let Some(a) = latest_article(&self.local(filter.clone()).await) {
             return Ok(Some(a));
         }
-        let (found, _) = tokio::join!(self.fetch(filter.clone()), self.add_relays_of(pk, false));
-        if let Some(a) = latest_article(&found?) {
+        // Your relays, plus the hint and the author's own write relays (asked
+        // directly, as temporary read-only relays).
+        let mut extra: Vec<String> = relay_hint.map(str::to_string).into_iter().collect();
+        extra.extend(self.author_write_relays(pk).await);
+        if let Some(a) = latest_article(&self.fetch_from(filter.clone(), &extra).await?) {
             return Ok(Some(a));
         }
+        self.add_user_relays().await;
         Ok(latest_article(&self.fetch(filter).await?))
     }
 
@@ -1089,7 +1204,7 @@ impl Session {
                 event_archive_template(id, &ev.pubkey, ev.kind, coordinate.as_deref(), now())
             }
             ItemTarget::Article { coordinate } => {
-                let a = self.fetch_article(coordinate).await?.ok_or_else(|| SessionError::Invalid("Article not found.".into()))?;
+                let a = self.fetch_article(coordinate, item.relay_hint.as_deref()).await?.ok_or_else(|| SessionError::Invalid("Article not found.".into()))?;
                 event_archive_template(&a.event_id, &a.pubkey, kind::LONG_FORM, Some(coordinate), now())
             }
         };

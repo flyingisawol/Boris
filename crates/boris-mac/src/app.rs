@@ -5,6 +5,7 @@
 //! [`Controller::handle`].
 
 use std::cell::{OnceCell, RefCell};
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -19,6 +20,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
+    NSUserInterfaceItemIdentification,
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSControlTextEditingDelegate, NSEventModifierFlags, NSFont,
     NSImage, NSLineBreakMode, NSMenu, NSMenuItem, NSScrollView, NSSecureTextField, NSSplitViewController, NSSplitViewItem,
@@ -73,10 +75,13 @@ enum Msg {
     Snapshot(String),
     /// Progress text for the status line.
     Status(String),
+    /// Relay settings + connection states, for the Relays window.
+    RelayRows(Vec<(boris_nostr::relays::RelaySetting, bool)>),
+    /// A relay's NIP-11 limits, checked before adding it.
+    RelayProbed { url: String, limits: Vec<String> },
     /// Re-sync the reading list (e.g. after waking from sleep).
     Refresh,
     /// Relay roles and states, for the status window.
-    RelayReport(Vec<boris_nostr::RelayReport>),
     /// One step of a focused highlight fading back to soft.
     Fade { gen: u64, token: u64, strength: f64 },
     /// Development: select a row (as a click would).
@@ -320,7 +325,7 @@ struct State {
     /// `None` = all categories.
     filter: Option<boris_core::events::Category>,
     /// Highlights tinted in the reader ("all"), or not ("none").
-    highlights_hidden: bool,
+    highlight_show: HighlightShow,
     /// Showing the Archive (finished items) instead of the reading list.
     show_archive: bool,
     /// What ⌘Z undoes, newest last.
@@ -328,11 +333,23 @@ struct State {
     /// A boris:// link that arrived before the session was ready; it wins
     /// over reopening the last-read item.
     pending_link: Option<ReadingItem>,
+    /// The Relays window, and its rows (settings + live status).
+    relays_window: Option<RelaysWindow>,
+    relay_rows: Vec<(boris_nostr::relays::RelaySetting, bool)>,
     /// From a link's `?highlight=`: (item key, highlight id, already fetched by id).
     focus_link: Option<(String, String, bool)>,
     current: Option<Current>,
     gen: u64,
     scale: f64,
+}
+
+/// The Relays window's views.
+#[derive(Clone)]
+struct RelaysWindow {
+    window: Retained<NSWindow>,
+    table: Retained<NSTableView>,
+    field: Retained<NSTextField>,
+    _delegate: Retained<RelaysTable>,
 }
 
 /// An action ⌘Z can undo.
@@ -411,12 +428,14 @@ define_class!(
 
     unsafe impl NSTableViewDataSource for Controller {
         #[unsafe(method(numberOfRowsInTableView:))]
-        fn number_of_rows(&self, _table: &NSTableView) -> NSInteger {
+        fn number_of_rows(&self, table: &NSTableView) -> NSInteger {
+            let _ = table;
             self.ivars().state.borrow().view.len() as NSInteger
         }
 
         #[unsafe(method(tableView:objectValueForTableColumn:row:))]
-        fn object_value(&self, _table: &NSTableView, _col: Option<&NSTableColumn>, row: NSInteger) -> *mut AnyObject {
+        fn object_value(&self, table: &NSTableView, col: Option<&NSTableColumn>, row: NSInteger) -> *mut AnyObject {
+            let _ = (table, col);
             let state = self.ivars().state.borrow();
             match state.at(row as usize) {
                 Some(item) => {
@@ -426,11 +445,13 @@ define_class!(
                 None => std::ptr::null_mut(),
             }
         }
+
     }
 
     unsafe impl NSTableViewDelegate for Controller {
         #[unsafe(method(tableViewSelectionDidChange:))]
-        fn selection_did_change(&self, _n: &NSNotification) {
+        fn selection_did_change(&self, n: &NSNotification) {
+            let _ = n;
             let row = self.ui(|ui| ui.table.selectedRow());
             if let Some(row) = row.filter(|r| *r >= 0) {
                 self.open_item(row as usize);
@@ -608,6 +629,14 @@ define_class!(
         #[unsafe(method(audioTick:))]
         fn action_audio_tick(&self, _timer: Option<&AnyObject>) {
             self.update_audio_cards();
+            // Keep the Relays window's connection dots current (every ~2s).
+            let visible = self.ivars().state.borrow().relays_window.as_ref().is_some_and(|w| w.window.isVisible());
+            static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+            let now = boris_nostr::now();
+            if visible && now >= LAST.load(std::sync::atomic::Ordering::Relaxed) + 2 {
+                LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+                self.refresh_relay_rows();
+            }
         }
 
         #[unsafe(method(didWake:))]
@@ -622,11 +651,48 @@ define_class!(
 
         #[unsafe(method(relayStatus:))]
         fn action_relay_status(&self, _sender: Option<&AnyObject>) {
-            let Some(session) = self.ivars().state.borrow().session.clone() else { return };
-            spawn(async move {
-                let report = session.relay_report().await;
-                post(Msg::RelayReport(report));
-            });
+            self.show_relays_window();
+        }
+
+        /// A switch in the Relays window: On, Read or Write for one relay.
+        #[unsafe(method(relaySwitch:))]
+        fn action_relay_switch(&self, sender: Option<&AnyObject>) {
+            let Some(switch) = sender.and_then(|s| s.downcast_ref::<objc2_app_kit::NSSwitch>()) else { return };
+            let on = switch.state() == objc2_app_kit::NSControlStateValueOn;
+            let column = switch.identifier().map(|i| i.to_string()).unwrap_or_default();
+            let Some((setting, _)) = self.ivars().state.borrow().relay_rows.get(switch.tag() as usize).cloned() else { return };
+            match column.as_str() {
+                "enabled" => self.edit_relays(move |s| s.set_enabled(&setting.url, on)),
+                "read" => self.edit_relays(move |s| s.set(&setting.url, on, setting.write)),
+                "write" => self.edit_relays(move |s| s.set(&setting.url, setting.read, on)),
+                _ => {}
+            }
+        }
+
+        #[unsafe(method(relayAdd:))]
+        fn action_relay_add(&self, _sender: Option<&AnyObject>) {
+            self.start_add_relay();
+        }
+
+        #[unsafe(method(relayRemove:))]
+        fn action_relay_remove(&self, _sender: Option<&AnyObject>) {
+            let row = self.ivars().state.borrow().relays_window.as_ref().map(|w| w.table.selectedRow()).unwrap_or(-1);
+            let url = usize::try_from(row).ok().and_then(|r| self.ivars().state.borrow().relay_rows.get(r).map(|(s, _)| s.url.clone()));
+            if let Some(url) = url {
+                self.edit_relays(move |s| s.remove(&url));
+            }
+        }
+
+        #[unsafe(method(relayRemoveAll:))]
+        fn action_relay_remove_all(&self, _sender: Option<&AnyObject>) {
+            if confirm(mtm(), "Remove all relays?", "Boris won't be able to load or publish anything until you add relays or restore the defaults.", "Remove All") {
+                self.edit_relays(|s| s.remove_all());
+            }
+        }
+
+        #[unsafe(method(relayRestore:))]
+        fn action_relay_restore(&self, _sender: Option<&AnyObject>) {
+            self.edit_relays(|s| s.restore_defaults());
         }
 
         #[unsafe(method(rowOpen:))]
@@ -688,9 +754,17 @@ define_class!(
             self.step_highlight(-1);
         }
 
+        /// ⌃⌘H: All → Mine → Following → None → All.
         #[unsafe(method(toggleHighlights:))]
         fn action_toggle_highlights(&self, _sender: Option<&AnyObject>) {
-            self.toggle_highlights();
+            let show = self.ivars().state.borrow().highlight_show;
+            self.set_highlight_show(HighlightShow::from_tag((show.tag() + 1) % 4));
+        }
+
+        #[unsafe(method(setHighlightShow:))]
+        fn action_set_highlight_show(&self, sender: Option<&AnyObject>) {
+            let tag = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()).map(|i| i.tag()).unwrap_or(0);
+            self.set_highlight_show(HighlightShow::from_tag(tag));
         }
 
         #[unsafe(method(filterChanged:))]
@@ -741,6 +815,124 @@ define_class!(
         }
     }
 );
+
+// Data source and delegate of the Relays window's table. It's view-based
+// (switches and coloured lights); the reading list's table stays cell-based,
+// which is why this isn't the controller.
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "BorisRelaysTable"]
+    struct RelaysTable;
+
+    unsafe impl NSObjectProtocol for RelaysTable {}
+    unsafe impl NSControlTextEditingDelegate for RelaysTable {}
+
+    unsafe impl NSTableViewDataSource for RelaysTable {
+        #[unsafe(method(numberOfRowsInTableView:))]
+        fn number_of_rows(&self, _table: &NSTableView) -> NSInteger {
+            with_controller(|c| c.ivars().state.borrow().relay_rows.len()).unwrap_or(0) as NSInteger
+        }
+    }
+
+    unsafe impl NSTableViewDelegate for RelaysTable {
+        #[unsafe(method(tableView:viewForTableColumn:row:))]
+        fn view_for(&self, table: &NSTableView, col: Option<&NSTableColumn>, row: NSInteger) -> *mut NSView {
+            let Some(col) = col else { return std::ptr::null_mut() };
+            let data = with_controller(|c| c.ivars().state.borrow().relay_rows.get(row as usize).cloned()).flatten();
+            let Some((setting, connected)) = data else { return std::ptr::null_mut() };
+            let view = relay_cell_view(&setting, connected, &col.identifier().to_string(), col.width(), table.rowHeight(), row);
+            Retained::autorelease_return(view)
+        }
+    }
+);
+
+impl RelaysTable {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+fn with_controller<R>(f: impl FnOnce(&Controller) -> R) -> Option<R> {
+    CONTROLLER.with(|c| c.get().map(|c| f(c)))
+}
+
+/// One cell of the Relays table: a traffic light, a label, or a switch.
+fn relay_cell_view(
+    setting: &boris_nostr::relays::RelaySetting,
+    connected: bool,
+    column: &str,
+    width: f64,
+    height: f64,
+    row: NSInteger,
+) -> Retained<NSView> {
+    let mtm = mtm();
+    let cell = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, width, height));
+    match column {
+        "enabled" | "read" | "write" => {
+            let switch = objc2_app_kit::NSSwitch::new(mtm);
+            switch.setControlSize(objc2_app_kit::NSControlSize::Small);
+            switch.sizeToFit();
+            let size = switch.frame().size;
+            switch.setFrame(rect(((width - size.width) / 2.0).max(0.0), ((height - size.height) / 2.0).max(0.0), size.width, size.height));
+            let on = match column {
+                "enabled" => setting.enabled,
+                "read" => setting.read,
+                _ => setting.write,
+            };
+            switch.setState(if on { objc2_app_kit::NSControlStateValueOn } else { objc2_app_kit::NSControlStateValueOff });
+            // Read/write roles are kept while a relay is off, but can't be changed.
+            switch.setEnabled(column == "enabled" || setting.enabled);
+            switch.setTag(row);
+            switch.setIdentifier(Some(&ns(column)));
+            with_controller(|c| unsafe {
+                let target: &AnyObject = c;
+                switch.setTarget(Some(target));
+                switch.setAction(Some(sel!(relaySwitch:)));
+            });
+            cell.addSubview(&switch);
+        }
+        _ => {
+            let (text, color, tip): (String, Retained<NSColor>, Option<&str>) = match column {
+                // Traffic light: green connected, red not connected, grey off.
+                "status" => match (setting.enabled, connected) {
+                    (false, _) => ("\u{25CF}".into(), NSColor::tertiaryLabelColor(), Some("Off")),
+                    (true, true) => ("\u{25CF}".into(), NSColor::systemGreenColor(), Some("Connected")),
+                    (true, false) => ("\u{25CF}".into(), NSColor::systemRedColor(), Some("Not connected")),
+                },
+                "source" => (
+                    match setting.source {
+                        boris_nostr::relays::RelaySource::Default => "Default",
+                        boris_nostr::relays::RelaySource::YourList => "Your list",
+                        boris_nostr::relays::RelaySource::Added => "Added",
+                    }
+                    .into(),
+                    if setting.enabled { NSColor::secondaryLabelColor() } else { NSColor::tertiaryLabelColor() },
+                    None,
+                ),
+                _ => (
+                    setting.url.trim_start_matches("wss://").to_string(),
+                    if setting.enabled { NSColor::labelColor() } else { NSColor::tertiaryLabelColor() },
+                    None,
+                ),
+            };
+            let label = NSTextField::labelWithString(&ns(&text), mtm);
+            label.setTextColor(Some(&color));
+            label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            if column == "status" {
+                label.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+                label.setAlignment(objc2_app_kit::NSTextAlignment::Center);
+            }
+            label.setToolTip(tip.map(ns).as_deref());
+            label.sizeToFit();
+            let h = label.frame().size.height;
+            label.setFrame(rect(2.0, ((height - h) / 2.0).max(0.0), (width - 4.0).max(0.0), h));
+            label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+            cell.addSubview(&label);
+        }
+    }
+    cell
+}
 
 fn mtm() -> MainThreadMarker {
     MainThreadMarker::new().expect("main thread")
@@ -1044,16 +1236,15 @@ impl Controller {
         let hl_count_item = objc2_app_kit::NSToolbarItem::initWithItemIdentifier(objc2_app_kit::NSToolbarItem::alloc(mtm), &ns(HL_COUNT_ITEM));
         hl_count_item.setLabel(&ns("Highlight count"));
         hl_count_item.setView(Some(&hl_count));
-        let hidden = objc2_foundation::NSUserDefaults::standardUserDefaults().boolForKey(&ns(HIDDEN_KEY));
-        self.ivars().state.borrow_mut().highlights_hidden = hidden;
-        let hl_toggle_item = objc2_app_kit::NSToolbarItem::initWithItemIdentifier(objc2_app_kit::NSToolbarItem::alloc(mtm), &ns(HL_TOGGLE_ITEM));
-        hl_toggle_item.setLabel(&ns("Show / hide highlights"));
-        unsafe {
-            hl_toggle_item.setTarget(Some(self));
-            hl_toggle_item.setAction(Some(sel!(toggleHighlights:)));
-        }
-        hl_toggle_item.setImage(highlights_icon(hidden).as_deref());
-        hl_toggle_item.setToolTip(Some(&ns(highlights_tooltip(hidden))));
+        let show = HighlightShow::saved();
+        self.ivars().state.borrow_mut().highlight_show = show;
+        let hl_menu_item = objc2_app_kit::NSMenuToolbarItem::initWithItemIdentifier(objc2_app_kit::NSMenuToolbarItem::alloc(mtm), &ns(HL_TOGGLE_ITEM));
+        hl_menu_item.setLabel(&ns("Highlights"));
+        hl_menu_item.setMenu(&highlight_show_menu(mtm, self));
+        hl_menu_item.setShowsIndicator(false);
+        let hl_toggle_item: Retained<objc2_app_kit::NSToolbarItem> = Retained::into_super(hl_menu_item);
+        hl_toggle_item.setImage(show.icon().as_deref());
+        hl_toggle_item.setToolTip(Some(&ns(&show.tooltip())));
         window.setTitle(&ns("Boris"));
         window.setContentViewController(Some(&split));
         let toolbar = objc2_app_kit::NSToolbar::initWithIdentifier(objc2_app_kit::NSToolbar::alloc(mtm), &ns("BorisToolbar"));
@@ -1071,6 +1262,7 @@ impl Controller {
         // the views (including the theme item) are in place.
         window.setToolbar(Some(&toolbar));
         window.setToolbarStyle(objc2_app_kit::NSWindowToolbarStyle::Unified);
+        self.mark_highlight_menus();
         // No title text in the toolbar: the sidebar toggle sits at the far
         // left, above the sidebar (the window is still titled "Boris").
         window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
@@ -1389,7 +1581,22 @@ impl Controller {
             Msg::Status(text) => self.set_status(&text),
             Msg::Fade { gen, token, strength } => self.on_fade(gen, token, strength),
             Msg::Refresh => self.refresh(),
-            Msg::RelayReport(report) => show_relay_report(mtm(), &report),
+            Msg::RelayRows(rows) => {
+                let changed = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let changed = state.relay_rows != rows;
+                    state.relay_rows = rows;
+                    changed
+                };
+                let window = self.ivars().state.borrow().relays_window.clone();
+                if let (true, Some(w)) = (changed, window) {
+                    // Reloading rebuilds the rows; keep the selection (for Remove).
+                    let selected = w.table.selectedRowIndexes();
+                    w.table.reloadData();
+                    w.table.selectRowIndexes_byExtendingSelection(&selected, false);
+                }
+            }
+            Msg::RelayProbed { url, limits } => self.finish_add_relay(url, limits),
             Msg::DevToggleTheme => self.set_dark(!is_dark(mtm())),
             Msg::DevFocusHighlight(i) => self.reveal_highlight(i),
             Msg::DevPlayAudio(i) => self.toggle_audio(i),
@@ -1575,6 +1782,181 @@ impl Controller {
         };
     }
 
+    /// Re-reads settings and connection states into the window.
+    fn refresh_relay_rows(&self) {
+        let Some(session) = self.ivars().state.borrow().session.clone() else { return };
+        spawn(async move {
+            let connected: HashSet<String> = session
+                .relay_report()
+                .await
+                .into_iter()
+                .filter(|r| r.connected)
+                .map(|r| r.url.trim_end_matches('/').to_string())
+                .collect();
+            let rows = boris_nostr::relay_settings().relays.into_iter().map(|r| {
+                let c = connected.contains(&r.url);
+                (r, c)
+            });
+            post(Msg::RelayRows(rows.collect()));
+        });
+    }
+
+    /// Edits the (Boris-only) relay settings and applies them to the pool.
+    fn edit_relays(&self, f: impl FnOnce(&mut boris_nostr::relays::RelaySettings) + Send + 'static) {
+        let Some(session) = self.ivars().state.borrow().session.clone() else { return };
+        spawn(async move {
+            session.edit_relay_settings(f).await;
+            let rows: Vec<_> = boris_nostr::relay_settings().relays.into_iter().map(|r| (r, false)).collect();
+            post(Msg::RelayRows(rows));
+        });
+        self.refresh_relay_rows();
+    }
+
+    /// Add: validate, check the relay's NIP-11 limits, then add (maybe read-only).
+    fn start_add_relay(&self) {
+        let Some(w) = self.ivars().state.borrow().relays_window.clone() else { return };
+        let input = w.field.stringValue().to_string();
+        let input = if input.contains("://") { input } else { format!("wss://{}", input.trim()) };
+        let Some(url) = boris_nostr::relays::normalize(&input) else {
+            alert(mtm(), "That isn't a relay address", "Enter something like wss://relay.example.com");
+            return;
+        };
+        if boris_nostr::relay_settings().get(&url).is_some() {
+            alert(mtm(), "Already in the list", &url);
+            return;
+        }
+        let http = self.ivars().state.borrow().reader.http().clone();
+        spawn(async move {
+            let info_url = url.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
+            let limits = async {
+                let res = http.get(&info_url).header("Accept", "application/nostr+json").send().await.ok()?;
+                let json: serde_json::Value = serde_json::from_str(&res.text().await.ok()?).ok()?;
+                let l = json.get("limitation")?;
+                let mut out = Vec::new();
+                for (key, label) in [("payment_required", "requires payment"), ("auth_required", "requires login"), ("restricted_writes", "restricts who can post")] {
+                    if l.get(key).and_then(|v| v.as_bool()) == Some(true) {
+                        out.push(label.to_string());
+                    }
+                }
+                Some(out)
+            };
+            let limits = tokio::time::timeout(Duration::from_secs(6), limits).await.ok().flatten().unwrap_or_default();
+            post(Msg::RelayProbed { url, limits });
+        });
+    }
+
+    fn finish_add_relay(&self, url: String, limits: Vec<String>) {
+        let mut read_only = false;
+        if !limits.is_empty() {
+            let a = NSAlert::new(mtm());
+            a.setMessageText(&ns(&format!("{} {}", url.trim_start_matches("wss://"), limits.join(", "))));
+            a.setInformativeText(&ns("It may reject your bookmarks and highlights. Add it as read-only (Boris reads from it but doesn't publish to it)?"));
+            a.addButtonWithTitle(&ns("Add Read-Only"));
+            a.addButtonWithTitle(&ns("Add Anyway"));
+            a.addButtonWithTitle(&ns("Cancel"));
+            match a.runModal() {
+                r if r == NSAlertFirstButtonReturn => read_only = true,
+                r if r == NSAlertFirstButtonReturn + 1 => {}
+                _ => return,
+            }
+        }
+        if let Some(w) = self.ivars().state.borrow().relays_window.clone() {
+            w.field.setStringValue(&ns(""));
+        }
+        self.edit_relays(move |s| {
+            if s.add(&url).is_ok() && read_only {
+                s.set(&url, true, false);
+            }
+        });
+    }
+
+    fn show_relays_window(&self) {
+        let mtm = mtm();
+        if let Some(w) = self.ivars().state.borrow().relays_window.clone() {
+            w.window.makeKeyAndOrderFront(None);
+            self.refresh_relay_rows();
+            return;
+        }
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect(0.0, 0.0, 640.0, 560.0),
+                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setTitle(&ns("Relays"));
+        window.setMinSize(NSSize::new(520.0, 320.0));
+        let Some(content) = window.contentView() else { return };
+        let target: &AnyObject = self;
+
+        let table = NSTableView::initWithFrame(NSTableView::alloc(mtm), rect(0.0, 0.0, 616.0, 320.0));
+        for (id, title, width) in [("status", "", 24.0), ("url", "Relay", 250.0), ("enabled", "On", 56.0), ("read", "Read", 56.0), ("write", "Write", 56.0), ("source", "Source", 96.0)] {
+            let col = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &ns(id));
+            col.setTitle(&ns(title));
+            col.setWidth(width);
+            col.setEditable(false);
+            if matches!(id, "enabled" | "read" | "write") {
+                col.headerCell().setAlignment(objc2_app_kit::NSTextAlignment::Center);
+            }
+            table.addTableColumn(&col);
+        }
+        table.setRowHeight(28.0);
+        table.setStyle(NSTableViewStyle::Inset);
+        let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect(12.0, 116.0, 616.0, 432.0));
+        scroll.setDocumentView(Some(&table));
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        content.addSubview(&scroll);
+
+        let note = NSTextField::wrappingLabelWithString(&ns("Boris-only settings: your published relay list isn't changed. On = Boris connects (switch off a relay that's down, keep it for later). Read = Boris loads from it; Write = Boris publishes your bookmarks and highlights to it."), mtm);
+        note.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        note.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        note.setFrame(rect(12.0, 74.0, 616.0, 40.0));
+        note.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        content.addSubview(&note);
+
+        let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(12.0, 46.0, 520.0, 24.0));
+        field.setPlaceholderString(Some(&ns("wss://relay.example.com")));
+        field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        unsafe {
+            field.setTarget(Some(target));
+            field.setAction(Some(sel!(relayAdd:)));
+        }
+        content.addSubview(&field);
+        let button = |title: &str, action: Sel, x: f64, y: f64, w: f64| {
+            let b = unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns(title), Some(target), Some(action), mtm) };
+            b.setFrame(rect(x, y, w, 28.0));
+            content.addSubview(&b);
+            b
+        };
+        let add = button("Add", sel!(relayAdd:), 540.0, 44.0, 88.0);
+        add.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        button("Remove", sel!(relayRemove:), 8.0, 10.0, 96.0);
+        button("Remove All", sel!(relayRemoveAll:), 106.0, 10.0, 110.0);
+        let restore = button("Restore Defaults", sel!(relayRestore:), 480.0, 10.0, 150.0);
+        restore.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+
+        let delegate = RelaysTable::new(mtm);
+        {
+            // Rows are there on first draw; connection states follow.
+            let mut state = self.ivars().state.borrow_mut();
+            state.relay_rows = boris_nostr::relay_settings().relays.into_iter().map(|r| (r, false)).collect();
+            state.relays_window = Some(RelaysWindow { window: window.clone(), table: table.clone(), field, _delegate: delegate.clone() });
+        }
+        // After the borrow ends: the table asks its data source right away.
+        unsafe {
+            table.setDataSource(Some(ProtocolObject::from_ref(&*delegate)));
+            table.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        }
+        table.reloadData();
+        window.center();
+        window.makeKeyAndOrderFront(None);
+        self.refresh_relay_rows();
+    }
+
     /// Never leave the reader empty: reopen the last item read (or the
     /// newest). With nothing to read, make sure the sidebar is visible.
     fn ensure_something_shown(&self) {
@@ -1602,20 +1984,30 @@ impl Controller {
     }
 
     fn snapshot(&self, path: &str) {
-        self.ui(|ui| {
-            // The frame view (content's superview) includes the toolbar.
-            let Some(content) = ui.window.contentView() else { return };
-            let view = unsafe { content.superview() }.unwrap_or(content);
-            let bounds = view.bounds();
-            let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(bounds) else { return };
-            view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
-            let data = unsafe {
-                rep.representationUsingType_properties(objc2_app_kit::NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new())
-            };
-            if let Some(data) = data {
-                let _ = std::fs::write(path, data.to_vec());
+        // Development: BORIS_DEV_RELAYS opens and snapshots the Relays window.
+        if std::env::var("BORIS_DEV_RELAYS").is_ok() {
+            if self.ivars().state.borrow().relays_window.is_none() {
+                self.show_relays_window();
             }
-        });
+            let w = self.ivars().state.borrow().relays_window.clone();
+            if let Some(w) = w {
+                // BORIS_DEV_RELAY_CLICK=row,column clicks that switch (on the first snapshot).
+                if let (Ok(spec), true) = (std::env::var("BORIS_DEV_RELAY_CLICK"), path.ends_with("-0.png")) {
+                    let mut it = spec.split(',');
+                    let row: NSInteger = it.next().and_then(|r| r.parse().ok()).unwrap_or(0);
+                    let col = w.table.columnWithIdentifier(&ns(it.next().unwrap_or("enabled")));
+                    let cell = w.table.viewAtColumn_row_makeIfNecessary(col, row, true);
+                    if let Some(switch) = cell.and_then(|c| c.subviews().firstObject()) {
+                        if let Some(switch) = switch.downcast_ref::<objc2_app_kit::NSSwitch>() {
+                            unsafe { switch.performClick(None) };
+                        }
+                    }
+                }
+                write_snapshot(&w.window, path);
+            }
+            return;
+        }
+        self.ui(|ui| write_snapshot(&ui.window, path));
     }
 
     // -----------------------------------------------------------------------
@@ -1955,7 +2347,7 @@ impl Controller {
         let focused = cur.focused.clone();
         let strength = cur.focus_strength;
         cur.anchors = anchors.clone();
-        let visible = !state.highlights_hidden;
+        let show = state.highlight_show;
         drop(state);
         self.ui(|ui| {
             if let Some(storage) = unsafe { ui.reader.textStorage() } {
@@ -1967,7 +2359,8 @@ impl Controller {
                     if let Some(r) = range {
                         if r.location + r.length <= storage.length() {
                             let s = if focused.as_deref() == Some(h.event_id.as_str()) { strength } else { 0.0 };
-                            render::apply_highlight(&storage, r, me.as_deref() == Some(h.pubkey.as_str()), s, visible);
+                            let mine = me.as_deref() == Some(h.pubkey.as_str());
+                            render::apply_highlight(&storage, r, mine, s, show.tints(mine));
                         }
                     }
                 }
@@ -2061,7 +2454,8 @@ impl Controller {
             None
         };
         let now = boris_nostr::now();
-        let template = boris_core::events::highlight_template(&text, &target, author.as_deref(), context.as_deref(), comment.as_deref(), now);
+        let (t_text, t_target, t_author, t_context, t_comment, t_hint) =
+            (text.clone(), target.clone(), author.clone(), context.clone(), comment.clone(), self.ivars().state.borrow().current.as_ref().and_then(|c| c.item.relay_hint.clone()));
         let pending = format!("pending-{now}-{}", text.len());
         let placeholder = Highlight {
             event_id: pending.clone(),
@@ -2089,6 +2483,26 @@ impl Controller {
         });
         self.set_status("Publishing highlight\u{2026}");
         spawn(async move {
+            // Relay hints: where the source can be found (its hint, else its
+            // author's write relay) and where its author publishes.
+            let author_hint = match &t_author {
+                Some(a) => session.hint_for_author(a).await,
+                None => None,
+            };
+            let source_hint = match &t_target {
+                ItemTarget::Web { .. } => None,
+                _ => t_hint.or_else(|| author_hint.clone()),
+            };
+            let template = boris_core::events::highlight_template(
+                &t_text,
+                &t_target,
+                t_author.as_deref(),
+                t_context.as_deref(),
+                t_comment.as_deref(),
+                now,
+                source_hint.as_deref(),
+                author_hint.as_deref(),
+            );
             let result = session.publish_highlight(template).await.map_err(|e| e.to_string());
             post(Msg::HighlightPublished { gen, pending, result });
         });
@@ -2137,7 +2551,13 @@ impl Controller {
     fn ordered_highlights(&self) -> Vec<usize> {
         let state = self.ivars().state.borrow();
         let Some(cur) = state.current.as_ref() else { return Vec::new() };
-        let mut order: Vec<(usize, usize)> = cur.anchors.iter().enumerate().filter_map(|(i, a)| a.map(|r| (r.location, i))).collect();
+        let me = state.session.as_ref().map(|s| s.public_key().to_hex());
+        let show = state.highlight_show;
+        let listed = |i: usize| {
+            cur.highlights.as_ref().and_then(|hs| hs.get(i)).is_some_and(|h| show.lists(me.as_deref() == Some(h.pubkey.as_str())))
+        };
+        let mut order: Vec<(usize, usize)> =
+            cur.anchors.iter().enumerate().filter(|(i, _)| listed(*i)).filter_map(|(i, a)| a.map(|r| (r.location, i))).collect();
         order.sort();
         order.into_iter().map(|(_, i)| i).collect()
     }
@@ -2191,21 +2611,33 @@ impl Controller {
         });
     }
 
-    /// Show all highlights tinted, or none (cycling still reveals one at a time).
-    fn toggle_highlights(&self) {
-        let hidden = {
-            let mut state = self.ivars().state.borrow_mut();
-            state.highlights_hidden = !state.highlights_hidden;
-            state.highlights_hidden
-        };
-        let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
-        defaults.setBool_forKey(hidden, &ns(HIDDEN_KEY));
+    /// Switches which highlights are tinted (and listed); remembered.
+    fn set_highlight_show(&self, show: HighlightShow) {
+        self.ivars().state.borrow_mut().highlight_show = show;
+        show.save();
         self.ui(|ui| {
-            ui.hl_toggle_item.setImage(highlights_icon(hidden).as_deref());
-            ui.hl_toggle_item.setToolTip(Some(&ns(highlights_tooltip(hidden))));
+            ui.hl_toggle_item.setImage(show.icon().as_deref());
+            ui.hl_toggle_item.setToolTip(Some(&ns(&show.tooltip())));
         });
+        self.mark_highlight_menus();
         self.apply_highlights();
-        self.set_status(if hidden { "Highlights hidden" } else { "Highlights shown" });
+        self.set_status(&format!("Highlights: {}", show.title().to_lowercase()));
+    }
+
+    /// Ticks the current mode in the toolbar menu and View → Highlights.
+    fn mark_highlight_menus(&self) {
+        let show = self.ivars().state.borrow().highlight_show;
+        self.ui(|ui| {
+            if let Some(item) = ui.hl_toggle_item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>() {
+                mark_highlight_show(&item.menu(), show);
+            }
+        });
+        let main = NSApplication::sharedApplication(mtm()).mainMenu();
+        if let Some(view) = main.and_then(|m| m.itemWithTitle(&ns("View"))).and_then(|i| i.submenu()) {
+            if let Some(sub) = view.itemWithTitle(&ns("Highlights")).and_then(|i| i.submenu()) {
+                mark_highlight_show(&sub, show);
+            }
+        }
     }
 
     /// Scrolls to an in-document target (e.g. a footnote) and flashes its line.
@@ -2258,7 +2690,7 @@ impl Controller {
             if state.gen != gen {
                 return;
             }
-            let visible = !state.highlights_hidden;
+            let show = state.highlight_show;
             let me = state.session.as_ref().map(|s| s.public_key().to_hex());
             let Some(cur) = state.current.as_mut() else { return };
             if cur.fade_token != token {
@@ -2273,7 +2705,7 @@ impl Controller {
             if strength <= 0.0 {
                 cur.focused = None; // done: the column's quote returns to normal too
             }
-            range.map(|r| (r, mine, visible))
+            range.map(|r| (r, mine, show.tints(mine)))
         };
         if strength <= 0.0 {
             self.apply_highlights();
@@ -2331,7 +2763,16 @@ impl Controller {
     fn show_panel(&self, highlights: &[Highlight], anchors: &[Option<NSRange>]) {
         self.update_highlight_count();
         let text = NSMutableAttributedString::new();
-        let heading = if highlights.is_empty() { "No highlights yet".to_string() } else { format!("{} highlights", highlights.len()) };
+        let show = self.ivars().state.borrow().highlight_show;
+        let me_hex = self.ivars().state.borrow().session.as_ref().map(|s| s.public_key().to_hex());
+        let is_listed = |h: &Highlight| show.lists(me_hex.as_deref() == Some(h.pubkey.as_str()));
+        let listed = highlights.iter().filter(|h| is_listed(h)).count();
+        let heading = match (highlights.len(), show) {
+            (0, _) => "No highlights yet".to_string(),
+            (n, HighlightShow::Mine) => format!("{listed} of {n} highlights \u{00B7} yours"),
+            (n, HighlightShow::Following) => format!("{listed} of {n} highlights \u{00B7} people you follow"),
+            (n, _) => format!("{n} highlights"),
+        };
         append(&text, &format!("{heading}\n\n"), &NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightSemibold }), &NSColor::secondaryLabelColor(), None);
         let me = self.ivars().state.borrow().session.as_ref().map(|s| s.public_key().to_hex());
         let focused = self.ivars().state.borrow().current.as_ref().and_then(|c| c.focused.clone());
@@ -2340,6 +2781,9 @@ impl Controller {
         order.sort_by_key(|&i| anchors.get(i).copied().flatten().map(|r| r.location).unwrap_or(usize::MAX));
         for i in order {
             let h = &highlights[i];
+            if !is_listed(h) {
+                continue;
+            }
             let mine = me.as_deref() == Some(h.pubkey.as_str());
             // Whitespace tidied for display (older highlights may carry doubled spaces).
             let quote = format!("\u{201C}{}\u{201D}\n", h.text.split_whitespace().collect::<Vec<_>>().join(" "));
@@ -2670,6 +3114,94 @@ const HL_NAV_ITEM: &str = "BorisHighlightNav";
 const HL_COUNT_ITEM: &str = "BorisHighlightCount";
 const HL_TOGGLE_ITEM: &str = "BorisHighlightToggle";
 const HIDDEN_KEY: &str = "BorisHighlightsHidden";
+const SHOW_KEY: &str = "BorisHighlightsShow";
+
+/// Which highlights are tinted in the text: everyone's, only yours (purple),
+/// only people you follow (orange), or none. Mine/Following also narrow the
+/// highlights column and ‹ › to that group; None keeps them all (a clean
+/// page you can still step through).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HighlightShow {
+    #[default]
+    All,
+    Mine,
+    Following,
+    None,
+}
+
+impl HighlightShow {
+    const ALL: [HighlightShow; 4] = [HighlightShow::All, HighlightShow::Mine, HighlightShow::Following, HighlightShow::None];
+
+    fn key(self) -> &'static str {
+        match self {
+            HighlightShow::All => "all",
+            HighlightShow::Mine => "mine",
+            HighlightShow::Following => "following",
+            HighlightShow::None => "none",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            HighlightShow::All => "All Highlights",
+            HighlightShow::Mine => "Only Mine",
+            HighlightShow::Following => "Only People I Follow",
+            HighlightShow::None => "No Highlights",
+        }
+    }
+
+    fn tag(self) -> NSInteger {
+        Self::ALL.iter().position(|&m| m == self).unwrap_or(0) as NSInteger
+    }
+
+    fn from_tag(tag: NSInteger) -> Self {
+        Self::ALL.get(tag as usize).copied().unwrap_or_default()
+    }
+
+    /// Whether a highlight (yours or not) is tinted in the text.
+    fn tints(self, mine: bool) -> bool {
+        match self {
+            HighlightShow::All => true,
+            HighlightShow::Mine => mine,
+            HighlightShow::Following => !mine,
+            HighlightShow::None => false,
+        }
+    }
+
+    /// Whether it's listed in the column and stepped through with ‹ ›.
+    fn lists(self, mine: bool) -> bool {
+        self == HighlightShow::None || self.tints(mine)
+    }
+
+    fn saved() -> Self {
+        let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+        if let Some(k) = defaults.stringForKey(&ns(SHOW_KEY)) {
+            let k = k.to_string();
+            return Self::ALL.into_iter().find(|m| m.key() == k).unwrap_or_default();
+        }
+        // Before the four modes: a plain hidden / shown switch.
+        if defaults.boolForKey(&ns(HIDDEN_KEY)) { HighlightShow::None } else { HighlightShow::All }
+    }
+
+    fn save(self) {
+        let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+        unsafe { defaults.setObject_forKey(Some(&ns(self.key())), &ns(SHOW_KEY)) };
+    }
+
+    fn icon(self) -> Option<Retained<NSImage>> {
+        let symbol = match self {
+            HighlightShow::All => "eye",
+            HighlightShow::Mine => "person",
+            HighlightShow::Following => "person.2",
+            HighlightShow::None => "eye.slash",
+        };
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), Some(&ns(self.title())))
+    }
+
+    fn tooltip(self) -> String {
+        format!("Highlights: {} (\u{2303}\u{2318}H to cycle)", self.title().to_lowercase())
+    }
+}
 const LAST_ITEM_KEY: &str = "BorisLastItem";
 const FILTER_KEY: &str = "BorisFilter";
 /// The filter row's last segment: the Archive.
@@ -2728,16 +3260,26 @@ fn saved_theme() -> Option<bool> {
     }
 }
 
-fn highlights_icon(hidden: bool) -> Option<Retained<NSImage>> {
-    let (symbol, label) = if hidden { ("eye.slash", "Show highlights") } else { ("eye", "Hide highlights") };
-    NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), Some(&ns(label)))
+/// The four highlight modes as a menu (toolbar and View menu share the shape).
+fn highlight_show_menu(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm);
+    for mode in HighlightShow::ALL {
+        let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &ns(mode.title()), Some(sel!(setHighlightShow:)), &ns("")) };
+        item.setTag(mode.tag());
+        unsafe { item.setTarget(Some(target)) };
+        menu.addItem(&item);
+    }
+    menu
 }
 
-fn highlights_tooltip(hidden: bool) -> &'static str {
-    if hidden {
-        "Highlights hidden \u{2014} click to show (\u{2303}\u{2318}H)"
-    } else {
-        "Highlights shown \u{2014} click to hide (\u{2303}\u{2318}H)"
+/// Ticks the current mode in a menu built by [`highlight_show_menu`] (or any
+/// menu holding those items).
+fn mark_highlight_show(menu: &NSMenu, show: HighlightShow) {
+    for item in menu.itemArray().iter() {
+        if item.action() == Some(sel!(setHighlightShow:)) {
+            let on = HighlightShow::from_tag(item.tag()) == show;
+            item.setState(if on { objc2_app_kit::NSControlStateValueOn } else { objc2_app_kit::NSControlStateValueOff });
+        }
     }
 }
 
@@ -2905,38 +3447,6 @@ fn open_item_in_browser(item: &ReadingItem) {
     }
 }
 
-/// Shows which relays Boris publishes to and reads from, and their state.
-fn show_relay_report(mtm: MainThreadMarker, report: &[boris_nostr::RelayReport]) {
-    let config = boris_nostr::relay_config();
-    let role = |r: &boris_nostr::RelayReport| -> &'static str {
-        if r.write {
-            "publish + read"
-        } else if config.indexers.contains(&r.url.trim_end_matches('/').to_string()) {
-            "profiles & relay lists"
-        } else if config.search.contains(&r.url.trim_end_matches('/').to_string()) {
-            "note lookup"
-        } else {
-            "read"
-        }
-    };
-    let connected = report.iter().filter(|r| r.connected).count();
-    let lines: Vec<String> = report
-        .iter()
-        .map(|r| {
-            let dot = if r.connected { "\u{25CF}" } else { "\u{25CB}" };
-            let state = if r.connected { String::new() } else { format!(" \u{2014} {}", r.status.to_lowercase()) };
-            format!("{dot} {}  ({}){state}", r.url.trim_start_matches("wss://").trim_end_matches('/'), role(r))
-        })
-        .collect();
-    let a = NSAlert::new(mtm);
-    a.setMessageText(&ns(&format!("Relays \u{2014} {connected} of {} connected", report.len())));
-    a.setInformativeText(&ns(&format!(
-        "Bookmarks and highlights are published to the \u{201C}publish\u{201D} relays (shared with the browser extension, plus your own write relays). Your reading list is read from all of them.\n\n{}",
-        lines.join("\n")
-    )));
-    a.runModal();
-}
-
 /// Asks for a highlight comment. `None` = cancelled.
 fn prompt_comment(mtm: MainThreadMarker, quote: &str) -> Option<String> {
     let a = NSAlert::new(mtm);
@@ -2972,6 +3482,9 @@ fn build_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let app_menu = submenu(mtm, &bar, "Boris");
     add_item(mtm, &app_menu, "About Boris", Some(sel!(orderFrontStandardAboutPanel:)), "", cmd);
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    // Relays are Boris's only settings so far: ⌘, opens them.
+    add_item(mtm, &app_menu, "Settings\u{2026}", Some(sel!(relayStatus:)), ",", cmd);
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &app_menu, "Sign Out…", Some(sel!(signOut:)), "", cmd);
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &app_menu, "Hide Boris", Some(sel!(hide:)), "h", cmd);
@@ -2980,7 +3493,7 @@ fn build_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let file = submenu(mtm, &bar, "File");
     add_item(mtm, &file, "Save Link…", Some(sel!(focusSaveField:)), "n", cmd);
     add_item(mtm, &file, "Refresh Reading List", Some(sel!(refresh:)), "r", cmd);
-    add_item(mtm, &file, "Relay Status\u{2026}", Some(sel!(relayStatus:)), "", cmd);
+    add_item(mtm, &file, "Relays\u{2026}", Some(sel!(relayStatus:)), "", cmd);
     add_item(mtm, &file, "Open Original", Some(sel!(openOriginal:)), "o", shift_cmd);
     file.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &file, "Archive", Some(sel!(archiveSelected:)), "a", NSEventModifierFlags::Command | NSEventModifierFlags::Control);
@@ -3012,7 +3525,17 @@ fn build_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     add_item(mtm, &view, "Toggle Light / Dark Mode", Some(sel!(toggleTheme:)), "l", cmd);
     add_item(mtm, &view, "Play / Pause Audio", Some(sel!(playPauseAudio:)), "p", NSEventModifierFlags::Command | NSEventModifierFlags::Option);
     view.addItem(&NSMenuItem::separatorItem(mtm));
-    add_item(mtm, &view, "Show / Hide Highlights", Some(sel!(toggleHighlights:)), "h", NSEventModifierFlags::Command | NSEventModifierFlags::Control);
+    add_item(mtm, &view, "Cycle Highlights", Some(sel!(toggleHighlights:)), "h", NSEventModifierFlags::Command | NSEventModifierFlags::Control);
+    {
+        let sub = NSMenu::new(mtm);
+        sub.setTitle(&ns("Highlights"));
+        for mode in HighlightShow::ALL {
+            let item = add_item(mtm, &sub, mode.title(), Some(sel!(setHighlightShow:)), "", cmd);
+            item.setTag(mode.tag());
+        }
+        let holder = add_item(mtm, &view, "Highlights", None, "", cmd);
+        holder.setSubmenu(Some(&sub));
+    }
     add_item(mtm, &view, "Next Highlight", Some(sel!(nextHighlight:)), "]", cmd);
     add_item(mtm, &view, "Previous Highlight", Some(sel!(previousHighlight:)), "[", cmd);
     view.addItem(&NSMenuItem::separatorItem(mtm));
@@ -3049,4 +3572,21 @@ pub fn run() {
     let controller = Controller::new(mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     app.run();
+}
+
+/// Writes a window (including its toolbar) as a PNG.
+fn write_snapshot(window: &NSWindow, path: &str) {
+    let Some(content) = window.contentView() else { return };
+    let view = unsafe { content.superview() }.unwrap_or(content);
+    view.layoutSubtreeIfNeeded();
+    view.display();
+    let bounds = view.bounds();
+    let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(bounds) else { return };
+    view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+    let data = unsafe {
+        rep.representationUsingType_properties(objc2_app_kit::NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new())
+    };
+    if let Some(data) = data {
+        let _ = std::fs::write(path, data.to_vec());
+    }
 }

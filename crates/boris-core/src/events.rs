@@ -664,6 +664,7 @@ pub const HIGHLIGHT_ALT: &str = "Highlight created by Boris. read.withboris.com"
 /// content = the selected text; the source as `r` (URL), `a` (article
 /// address) or `e` (note); the source's author as `p`; optional `context`
 /// and `comment`; and the Boris `alt` tag.
+#[allow(clippy::too_many_arguments)]
 pub fn highlight_template(
     text: &str,
     source: &ItemTarget,
@@ -671,14 +672,21 @@ pub fn highlight_template(
     context: Option<&str>,
     comment: Option<&str>,
     now: i64,
+    source_hint: Option<&str>,
+    author_hint: Option<&str>,
 ) -> EventTemplate {
+    // Relay hints (third element) help other clients find the source and its author.
+    let with_hint = |name: &str, value: &str, hint: Option<&str>| match hint.filter(|h| !h.is_empty()) {
+        Some(h) => tag(&[name, value, h]),
+        None => tag(&[name, value]),
+    };
     let mut tags = vec![match source {
         ItemTarget::Web { url } => tag(&["r", url]),
-        ItemTarget::Article { coordinate } => tag(&["a", coordinate]),
-        ItemTarget::Event { id } => tag(&["e", id]),
+        ItemTarget::Article { coordinate } => with_hint("a", coordinate, source_hint),
+        ItemTarget::Event { id } => with_hint("e", id, source_hint),
     }];
     if let Some(pk) = source_author.filter(|p| p.len() == 64) {
-        tags.push(tag(&["p", pk]));
+        tags.push(with_hint("p", pk, author_hint));
     }
     // Context only when it adds something: not when the selection already
     // is the whole sentence (ignoring punctuation, quotes and spacing).
@@ -779,7 +787,7 @@ mod tests {
     fn highlight_template_matches_web_boris_and_parses_back() {
         let pk = "a".repeat(64);
         let src = ItemTarget::Article { coordinate: format!("30023:{pk}:slug") };
-        let t = highlight_template(" the quote ", &src, Some(&pk), Some("Before. the quote here. After."), Some("so true"), 7);
+        let t = highlight_template(" the quote ", &src, Some(&pk), Some("Before. the quote here. After."), Some("so true"), 7, None, None);
         assert_eq!(t.kind, 9802);
         assert_eq!(t.content, "the quote");
         assert_eq!(t.tags[0], tag(&["a", &format!("30023:{pk}:slug")]));
@@ -788,10 +796,14 @@ mod tests {
         let h = Highlight::from_event(&ev(t.kind, t.created_at, t.tags.clone(), &t.content)).unwrap();
         assert_eq!(h.source, HighlightSource::Address(format!("30023:{pk}:slug")));
         assert_eq!(h.comment.as_deref(), Some("so true"));
-        let web = highlight_template("x", &ItemTarget::Web { url: "https://a.com/p".into() }, None, None, None, 1);
+        let web = highlight_template("x", &ItemTarget::Web { url: "https://a.com/p".into() }, None, None, None, 1, None, None);
+        // Relay hints on the source and author tags.
+        let hinted = highlight_template("x", &src, Some(&pk), None, None, 1, Some("wss://src.relay"), Some("wss://author.relay"));
+        assert_eq!(hinted.tags[0], tag(&["a", &format!("30023:{pk}:slug"), "wss://src.relay"]));
+        assert_eq!(hinted.tags[1], tag(&["p", &pk, "wss://author.relay"]));
         assert_eq!(web.tags[0], tag(&["r", "https://a.com/p"]));
         // A whole sentence selected (even without its full stop): no context tag.
-        let whole = highlight_template("Bitcoin is the rediscovery of money", &ItemTarget::Web { url: "https://a".into() }, None, Some("Bitcoin is the rediscovery of money."), None, 1);
+        let whole = highlight_template("Bitcoin is the rediscovery of money", &ItemTarget::Web { url: "https://a".into() }, None, Some("Bitcoin is the rediscovery of money."), None, 1, None, None);
         assert!(!whole.tags.iter().any(|t| t[0] == "context"), "{:?}", whole.tags);
     }
 
