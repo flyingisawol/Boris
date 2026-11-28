@@ -228,6 +228,9 @@ pub struct Highlight {
     pub comment: Option<String>,
     pub source: HighlightSource,
     pub authors: Vec<String>,
+    /// Relay hint on the source's `a`/`e` tag, if the highlighter gave one.
+    #[serde(default)]
+    pub source_hint: Option<String>,
 }
 
 impl Highlight {
@@ -255,6 +258,15 @@ impl Highlight {
             text: ev.content.clone(),
             context: ev.tag("context").map(str::to_string).filter(|c| !c.trim().is_empty()),
             comment: ev.tag("comment").map(str::to_string).filter(|c| !c.trim().is_empty()),
+            source_hint: ev
+                .tags_named(match source {
+                    HighlightSource::Address(_) => "a",
+                    _ => "e",
+                })
+                .next()
+                .and_then(|t| t.get(1))
+                .filter(|h| h.starts_with("wss://") || h.starts_with("ws://"))
+                .cloned(),
             source,
             authors: ev.tags_named("p").filter_map(|t| t.first().cloned()).collect(),
         })
@@ -739,6 +751,20 @@ mod tests {
 
     fn ev(kind: u16, created_at: i64, tags: Vec<Vec<String>>, content: &str) -> RawEvent {
         RawEvent { id: format!("id{created_at}"), pubkey: "pk".into(), created_at, kind, tags, content: content.into(), sig: String::new() }
+    }
+
+    #[test]
+    fn highlight_source_relay_hint() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let note = ev(kind::HIGHLIGHT, 1, vec![t(&["e", "abc", "wss://relay.example"]), t(&["p", "author"])], "quote");
+        let h = Highlight::from_event(&note).unwrap();
+        assert_eq!(h.source, HighlightSource::Event("abc".into()));
+        assert_eq!(h.source_hint.as_deref(), Some("wss://relay.example"));
+        // Not a relay URL (e.g. a marker in the hint slot): ignored.
+        let marked = ev(kind::HIGHLIGHT, 2, vec![t(&["a", "30023:pk:d", "source"])], "quote");
+        assert_eq!(Highlight::from_event(&marked).unwrap().source_hint, None);
+        let web = ev(kind::HIGHLIGHT, 3, vec![t(&["r", "https://x.y/a"])], "quote");
+        assert_eq!(Highlight::from_event(&web).unwrap().source_hint, None);
     }
 
     #[test]

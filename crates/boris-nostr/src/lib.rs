@@ -135,6 +135,30 @@ pub struct Session {
     keys: Option<Keys>,
 }
 
+/// Highlights the Explore feed keeps (newest first).
+pub const FEED_LIMIT: usize = 1000;
+
+/// Web-of-trust relays: they only accept events from trusted authors.
+pub const WOT_RELAYS: [&str; 2] = ["wss://wot.dergigi.com", "wss://wot.rejecttheframe.xyz"];
+
+/// Authors the feed's "Trusted" filter lets through, and how that was decided.
+#[derive(Debug, Clone, Default)]
+pub struct Trust {
+    pub pubkeys: HashSet<String>,
+    pub source: TrustSource,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TrustSource {
+    /// Not worked out yet.
+    #[default]
+    Unknown,
+    /// From the WoT relays (how many answered).
+    WotRelays(usize),
+    /// WoT relays unreachable: people your follows follow.
+    FollowsOfFollows,
+}
+
 pub fn now() -> i64 {
     Timestamp::now().as_secs() as i64
 }
@@ -387,9 +411,28 @@ impl Session {
     }
 
     async fn fetch_inner(&self, filter: Filter, extra: &[String], wait_for_stragglers: bool) -> Result<Vec<RawEvent>, SessionError> {
+        self.fetch_targets(filter, extra, wait_for_stragglers, true).await
+    }
+
+    /// Queries only `relays` (joined as temporary read-only relays if needed).
+    /// Returns the events and how many of the relays were reachable.
+    async fn fetch_only(&self, filter: Filter, relays: &[String]) -> (Vec<RawEvent>, usize) {
+        let events = self.fetch_targets(filter, relays, true, false).await.unwrap_or_default();
+        let pool = self.client.relays().await;
+        let reached = relays
+            .iter()
+            .filter_map(|u| RelayUrl::parse(u).ok())
+            .filter(|u| pool.get(u).is_some_and(|r| r.status() == RelayStatus::Connected))
+            .count();
+        (events, reached)
+    }
+
+    async fn fetch_targets(&self, filter: Filter, extra: &[String], wait_for_stragglers: bool, base: bool) -> Result<Vec<RawEvent>, SessionError> {
         use futures::StreamExt;
         let start = Instant::now();
-        let mut targets = if wait_for_stragglers {
+        let mut targets = if !base {
+            Vec::new()
+        } else if wait_for_stragglers {
             self.connected_relays(CONNECT_WAIT).await
         } else {
             let now = self.connected_relays(Duration::ZERO).await;
@@ -1025,6 +1068,78 @@ impl Session {
         // Only ask relays for highlights by the user and people they follow.
         self.fetch(highlight_filter(target).authors(self.circle().await)).await?;
         Ok(self.highlights_local(target).await)
+    }
+
+    // -----------------------------------------------------------------------
+    // Explore: the highlight feed
+    // -----------------------------------------------------------------------
+
+    /// Stored highlights from everyone, newest first (instant).
+    pub async fn highlight_feed_local(&self) -> Vec<Highlight> {
+        let mut events = self.local(Filter::new().kind(Kind::from(kind::HIGHLIGHT)).limit(FEED_LIMIT)).await;
+        events.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        events.iter().filter_map(Highlight::from_event).collect()
+    }
+
+    /// Pulls highlights from the read relays: the newest [`FEED_LIMIT`], or
+    /// only what's new since `since`. Returns the stored feed afterwards.
+    pub async fn sync_highlight_feed(&self, since: Option<i64>) -> Result<Vec<Highlight>, SessionError> {
+        let mut filter = Filter::new().kind(Kind::from(kind::HIGHLIGHT)).limit(FEED_LIMIT);
+        if let Some(since) = since {
+            filter = filter.since(Timestamp::from(since.max(0) as u64));
+        }
+        self.fetch(filter).await?;
+        Ok(self.highlight_feed_local().await)
+    }
+
+    /// Who counts as trusted for the feed's "Trusted" filter, among `authors`.
+    ///
+    /// WoT relays only accept events from people their operators' web of trust
+    /// includes, so anyone they hold a profile or highlight from is trusted.
+    /// If none of them can be reached, falls back to people followed by
+    /// people you follow. You and your follows are always trusted.
+    pub async fn trusted_authors(&self, authors: &[String]) -> Trust {
+        let circle: HashSet<String> = self.circle().await.iter().map(|pk| pk.to_hex()).collect();
+        let unknown: Vec<PublicKey> = authors
+            .iter()
+            .filter(|a| !circle.contains(*a))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter_map(|a| PublicKey::from_hex(a).ok())
+            .collect();
+        let wot: Vec<String> = WOT_RELAYS.iter().map(|s| s.to_string()).collect();
+        let mut pubkeys = circle.clone();
+        let mut reached = 0;
+        for chunk in unknown.chunks(200) {
+            let filter = Filter::new().authors(chunk.to_vec()).kinds([Kind::Metadata, Kind::from(kind::HIGHLIGHT)]).limit(4000);
+            let (events, r) = self.fetch_only(filter, &wot).await;
+            reached = reached.max(r);
+            pubkeys.extend(events.into_iter().map(|e| e.pubkey));
+            if r == 0 {
+                break;
+            }
+        }
+        if unknown.is_empty() {
+            // Nothing to check: say whether the WoT relays are up anyway.
+            reached = self.fetch_only(Filter::new().kind(Kind::Metadata).limit(1), &wot).await.1;
+        }
+        if reached > 0 {
+            return Trust { pubkeys, source: TrustSource::WotRelays(reached) };
+        }
+        // Both WoT relays down: people your follows follow.
+        let follows: Vec<PublicKey> = circle.iter().filter_map(|p| PublicKey::from_hex(p).ok()).collect();
+        let mut lists = self.local(Filter::new().authors(follows.clone()).kind(Kind::ContactList)).await;
+        if lists.len() < follows.len() / 2 {
+            for chunk in follows.chunks(200) {
+                if let Ok(more) = self.fetch(Filter::new().authors(chunk.to_vec()).kind(Kind::ContactList)).await {
+                    lists.extend(more);
+                }
+            }
+        }
+        for list in &lists {
+            pubkeys.extend(list.tags_named("p").filter_map(|t| t.first()).filter(|p| p.len() == 64).cloned());
+        }
+        Trust { pubkeys, source: TrustSource::FollowsOfFollows }
     }
 
     /// Display names for pubkeys (hex): local store first, relays for the rest.

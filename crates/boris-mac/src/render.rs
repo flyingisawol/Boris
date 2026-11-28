@@ -325,16 +325,60 @@ pub fn set_attachment(string: &NSMutableAttributedString, idx: usize, image: &NS
     }
 }
 
+/// Highlight colours, by who made them: you (cyan), people you follow
+/// (orange), everyone else (purple — the colour of highlights on Nostr).
+///
+/// Development: `BORIS_DEV_MINE_COLOR=cyan|teal|#rrggbb` tries other cyans.
+pub fn mine_color() -> Retained<NSColor> {
+    match std::env::var("BORIS_DEV_MINE_COLOR").ok().as_deref() {
+        Some("teal") => NSColor::systemTealColor(),
+        Some("cyan") => NSColor::systemCyanColor(),
+        Some(hex) if hex.starts_with('#') && hex.len() == 7 => {
+            let v = u32::from_str_radix(&hex[1..], 16).unwrap_or(0x00B8D9);
+            rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+        }
+        // "Sky": a cyan leaning blue.
+        _ => rgb(0x3B, 0xB8, 0xF0),
+    }
+}
+
+pub fn following_color() -> Retained<NSColor> {
+    NSColor::systemOrangeColor()
+}
+
+pub fn everyone_color() -> Retained<NSColor> {
+    NSColor::systemPurpleColor()
+}
+
+/// Whose highlight it is, relative to the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Mine,
+    Following,
+    Everyone,
+}
+
+impl Level {
+    pub fn color(self) -> Retained<NSColor> {
+        match self {
+            Level::Mine => mine_color(),
+            Level::Following => following_color(),
+            Level::Everyone => everyone_color(),
+        }
+    }
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0)
+}
+
 /// Paints a highlight at an absolute UTF-16 range: very soft by default,
 /// full strength when `focused` (picked in the highlights column, or just made).
 /// `strength` blends from resting (0.0) to full (1.0), for the focus fade.
 /// With highlights hidden (`visible == false`) the resting state is no tint.
-pub fn apply_highlight(string: &NSMutableAttributedString, range: NSRange, mine: bool, strength: f64, visible: bool) {
-    let (base, soft, full) = if mine {
-        (NSColor::systemPurpleColor(), 0.13, 0.42)
-    } else {
-        (NSColor::systemOrangeColor(), 0.08, 0.32)
-    };
+pub fn apply_highlight(string: &NSMutableAttributedString, range: NSRange, level: Level, strength: f64, visible: bool) {
+    let (soft, full) = if level == Level::Mine { (0.14, 0.42) } else { (0.08, 0.32) };
+    let base = level.color();
     let soft = if visible { soft } else { 0.0 };
     if !visible && strength <= 0.0 {
         unsafe { string.removeAttribute_range(NSBackgroundColorAttributeName, range) };

@@ -18,7 +18,7 @@ use boris_reader::Reader;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSUserInterfaceItemIdentification,
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
@@ -88,6 +88,11 @@ enum Msg {
     DevSelect(usize),
     /// A linked highlight fetched by id (it wasn't among the item's highlights).
     LinkedHighlight { gen: u64, highlight: Highlight },
+    /// The feed's highlights (and your circle), from the store or a sync.
+    Feed { highlights: Vec<Highlight>, circle: HashSet<String> },
+    FeedNames(std::collections::HashMap<String, String>),
+    OpenFeedHighlight { highlight: Highlight, hint: Option<String> },
+    FeedTrust(boris_nostr::Trust),
     /// Titles resolved in the background, merged into whatever list is shown.
     Titles(Vec<ReadingItem>),
     /// Development: flip light/dark.
@@ -326,6 +331,8 @@ struct State {
     filter: Option<boris_core::events::Category>,
     /// Highlights tinted in the reader ("all"), or not ("none").
     highlight_show: HighlightShow,
+    explore: Explore,
+    explore_ui: Option<ExploreUi>,
     /// Showing the Archive (finished items) instead of the reading list.
     show_archive: bool,
     /// What ⌘Z undoes, newest last.
@@ -483,6 +490,7 @@ define_class!(
                 HL_NAV_ITEM => Some(ui.hl_nav_item.clone()),
                 HL_COUNT_ITEM => Some(ui.hl_count_item.clone()),
                 HL_TOGGLE_ITEM => Some(ui.hl_toggle_item.clone()),
+                EXPLORE_ITEM => Some(explore_toolbar_item(self)),
                 _ => None,
             });
             match item.flatten() {
@@ -546,6 +554,10 @@ define_class!(
             } else {
                 link.downcast_ref::<NSString>().map(|s| s.to_string()).unwrap_or_default()
             };
+            if let Some(i) = s.strip_prefix("boris-feed:").and_then(|n| n.parse::<usize>().ok()) {
+                self.open_feed_highlight(i);
+                return objc2::runtime::Bool::YES;
+            }
             if !is_panel {
                 // Footnotes and other in-page links jump within the reader;
                 // everything else opens in the browser (default behaviour).
@@ -631,6 +643,13 @@ define_class!(
             self.update_audio_cards();
             // Keep the Relays window's connection dots current (every ~2s).
             let visible = self.ivars().state.borrow().relays_window.as_ref().is_some_and(|w| w.window.isVisible());
+            let feed_due = {
+                let e = &self.ivars().state.borrow().explore;
+                e.visible && !e.syncing && boris_nostr::now() - e.last_sync >= FEED_RESYNC_SECS
+            };
+            if feed_due {
+                self.sync_feed();
+            }
             static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
             let now = boris_nostr::now();
             if visible && now >= LAST.load(std::sync::atomic::Ordering::Relaxed) + 2 {
@@ -667,6 +686,43 @@ define_class!(
                 "write" => self.edit_relays(move |s| s.set(&setting.url, setting.read, on)),
                 _ => {}
             }
+        }
+
+        #[unsafe(method(showExplore:))]
+        fn action_show_explore(&self, _sender: Option<&AnyObject>) {
+            self.show_feed();
+        }
+
+        #[unsafe(method(feedLevels:))]
+        fn action_feed_levels(&self, sender: Option<&AnyObject>) {
+            let i = sender.and_then(|s| s.downcast_ref::<objc2_app_kit::NSButton>()).map(|b| b.tag()).unwrap_or(-1);
+            let Some(chips) = self.ivars().state.borrow().explore_ui.as_ref().map(|e| e.levels.clone()) else { return };
+            let show = {
+                let mut state = self.ivars().state.borrow_mut();
+                let show = &mut state.explore.show;
+                match i {
+                    0 => show.mine = !show.mine,
+                    1 => show.following = !show.following,
+                    2 => show.everyone = !show.everyone,
+                    _ => return,
+                }
+                *show
+            };
+            mark_feed_levels(&chips, show);
+            show.save();
+            self.render_feed();
+        }
+
+        #[unsafe(method(feedTrusted:))]
+        fn action_feed_trusted(&self, sender: Option<&AnyObject>) {
+            let on = sender.and_then(|s| s.downcast_ref::<objc2_app_kit::NSSwitch>()).is_none_or(|s| s.state() == objc2_app_kit::NSControlStateValueOn);
+            let show = {
+                let mut state = self.ivars().state.borrow_mut();
+                state.explore.show.trusted = on;
+                state.explore.show
+            };
+            show.save();
+            self.render_feed();
         }
 
         #[unsafe(method(relayAdd:))]
@@ -939,6 +995,364 @@ fn mtm() -> MainThreadMarker {
 }
 
 // ---------------------------------------------------------------------------
+// Explore: the highlight feed
+// ---------------------------------------------------------------------------
+
+impl Controller {
+    /// The middle column: the reader, with the feed stacked over it (hidden
+    /// until shown).
+    fn build_explore(&self, mtm: MainThreadMarker, reader_scroll: &NSScrollView) -> Retained<NSView> {
+        let (w, h) = (640.0, 720.0);
+        let middle = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, w, h));
+        reader_scroll.setFrame(rect(0.0, 0.0, w, h));
+        reader_scroll.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        middle.addSubview(reader_scroll);
+
+        let feed = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, w, h));
+        feed.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        feed.setHidden(true);
+        let header_h = 44.0;
+        let scroll = NSTextView::scrollableTextView(mtm);
+        scroll.setFrame(rect(0.0, 0.0, w, h - header_h));
+        scroll.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        let text = scroll.documentView().and_then(|v| v.downcast::<NSTextView>().ok()).expect("text view");
+        text.setEditable(false);
+        text.setSelectable(true);
+        text.setTextContainerInset(NSSize::new(48.0, 20.0));
+        unsafe {
+            let keys: [&objc2_foundation::NSAttributedStringKey; 1] = [objc2_app_kit::NSCursorAttributeName];
+            let values: [&AnyObject; 1] = [&objc2_app_kit::NSCursor::pointingHandCursor()];
+            text.setLinkTextAttributes(Some(&objc2_foundation::NSDictionary::from_slices(&keys, &values)));
+            text.setDelegate(Some(ProtocolObject::from_ref(self)));
+        }
+        feed.addSubview(&scroll);
+
+        // Header: level toggles, "Trusted", and a summary.
+        let header = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, h - header_h, w, header_h));
+        header.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin);
+        let target: &AnyObject = self;
+        let show = FeedShow::saved();
+        // Level filters: three chips, each on (tinted pill) or off (outline).
+        let mut levels: Vec<LevelChip> = Vec::new();
+        let mut x = 20.0;
+        for (i, (_, label)) in FEED_LEVELS.into_iter().enumerate() {
+            let button = unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns(label), Some(target), Some(sel!(feedLevels:)), mtm) };
+            button.setBordered(false);
+            button.setTag(i as NSInteger);
+            button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            button.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe { objc2_app_kit::NSFontWeightMedium })));
+            button.setImage(dot_image(&NSColor::labelColor(), label, true).as_deref());
+            button.sizeToFit();
+            let bw = button.frame().size.width + 18.0;
+            let chip = objc2_app_kit::NSBox::initWithFrame(objc2_app_kit::NSBox::alloc(mtm), rect(x, 10.0, bw, 24.0));
+            chip.setBoxType(objc2_app_kit::NSBoxType::Custom);
+            chip.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+            chip.setCornerRadius(12.0);
+            chip.setBorderWidth(1.0);
+            chip.setContentViewMargins(NSSize::new(0.0, 0.0));
+            button.setFrame(rect(0.0, 0.0, bw, 24.0));
+            chip.addSubview(&button);
+            header.addSubview(&chip);
+            levels.push(LevelChip { chip, button });
+            x += bw + 6.0;
+        }
+        mark_feed_levels(&levels, show);
+        let lw = x - 6.0 - 20.0;
+
+        let trusted = objc2_app_kit::NSSwitch::new(mtm);
+        trusted.setControlSize(objc2_app_kit::NSControlSize::Small);
+        trusted.sizeToFit();
+        let sw = trusted.frame().size;
+        trusted.setFrameOrigin(NSPoint::new(20.0 + lw + 18.0, (header_h - sw.height) / 2.0));
+        trusted.setState(if show.trusted { objc2_app_kit::NSControlStateValueOn } else { objc2_app_kit::NSControlStateValueOff });
+        unsafe {
+            trusted.setTarget(Some(target));
+            trusted.setAction(Some(sel!(feedTrusted:)));
+        }
+        trusted.setToolTip(Some(&ns("Only show highlights from people in the web of trust (checked with WoT relays)")));
+        header.addSubview(&trusted);
+        let trusted_label = NSTextField::labelWithString(&ns("Trusted"), mtm);
+        trusted_label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        trusted_label.sizeToFit();
+        let tl = trusted_label.frame().size;
+        trusted_label.setFrameOrigin(NSPoint::new(20.0 + lw + 18.0 + sw.width + 6.0, (header_h - tl.height) / 2.0));
+        header.addSubview(&trusted_label);
+
+        let info = NSTextField::labelWithString(&ns(""), mtm);
+        info.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        info.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        info.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+        info.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        let info_x = 20.0 + lw + 18.0 + sw.width + 6.0 + tl.width + 12.0;
+        info.setFrame(rect(info_x, (header_h - 16.0) / 2.0, (w - info_x - 20.0).max(40.0), 16.0));
+        info.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        header.addSubview(&info);
+        let line = objc2_app_kit::NSBox::initWithFrame(objc2_app_kit::NSBox::alloc(mtm), rect(0.0, 0.0, w, 1.0));
+        line.setBoxType(objc2_app_kit::NSBoxType::Separator);
+        line.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        header.addSubview(&line);
+        feed.addSubview(&header);
+        middle.addSubview(&feed);
+
+        let mut state = self.ivars().state.borrow_mut();
+        state.explore.show = show;
+        state.explore_ui = Some(ExploreUi { reader_scroll: reader_scroll.retain(), feed, text, levels, _trusted: trusted, info });
+        middle
+    }
+
+    fn explore_ui(&self) -> Option<ExploreUi> {
+        self.ivars().state.borrow().explore_ui.clone()
+    }
+
+    /// Shows the feed in the middle column (the reader steps aside).
+    fn show_feed(&self) {
+        // The article is closed: its players and highlight state go with it.
+        self.clear_audio_cards();
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            state.explore.visible = true;
+            state.current = None;
+            state.gen += 1;
+        }
+        if let Some(e) = self.explore_ui() {
+            e.reader_scroll.setHidden(true);
+            e.feed.setHidden(false);
+        }
+        self.ui(|ui| {
+            unsafe { ui.table.deselectAll(None) };
+            ui.highlight_button.setHidden(true);
+            ui.window.makeFirstResponder(None);
+        });
+        self.update_highlight_count();
+        self.show_feed_panel();
+        self.center_column();
+        self.render_feed();
+        let (empty, syncing) = {
+            let e = &self.ivars().state.borrow().explore;
+            (e.highlights.is_empty(), e.syncing)
+        };
+        if !syncing && (empty || boris_nostr::now() - self.ivars().state.borrow().explore.last_sync >= FEED_RESYNC_SECS) {
+            self.sync_feed();
+        }
+    }
+
+    /// Back to the reader (called whenever something is opened).
+    fn hide_feed(&self) {
+        let was = std::mem::replace(&mut self.ivars().state.borrow_mut().explore.visible, false);
+        if !was {
+            return;
+        }
+        if let Some(e) = self.explore_ui() {
+            e.feed.setHidden(true);
+            e.reader_scroll.setHidden(false);
+        }
+    }
+
+    /// Stored feed at once, then relays (only what's new after the first
+    /// sync), then names, then who's trusted.
+    fn sync_feed(&self) {
+        let (session, newest, first) = {
+            let mut state = self.ivars().state.borrow_mut();
+            let Some(session) = state.session.clone() else { return };
+            if state.explore.syncing {
+                return;
+            }
+            state.explore.syncing = true;
+            state.explore.synced_once = true;
+            state.explore.last_sync = boris_nostr::now();
+            let newest = state.explore.highlights.first().map(|h| h.created_at);
+            (session, newest, !state.explore.synced_once)
+        };
+        spawn(async move {
+            let t = std::time::Instant::now();
+            let circle: HashSet<String> = session.circle().await.iter().map(|pk| pk.to_hex()).collect();
+            // The first sync of a launch pulls the newest FEED_LIMIT (the store
+            // may hold only a few); later ones only what's new, with a little
+            // overlap because relays don't all have every event at once.
+            let since = if first { None } else { newest.map(|s| s - 600) };
+            if first {
+                post(Msg::Feed { highlights: session.highlight_feed_local().await, circle: circle.clone() });
+            }
+            let highlights = match session.sync_highlight_feed(since).await {
+                Ok(h) => h,
+                Err(_) => session.highlight_feed_local().await,
+            };
+            boris_nostr::log(|| format!("STAGE feed: {} highlights in {:.1}s", highlights.len(), t.elapsed().as_secs_f64()));
+            let authors: Vec<String> = {
+                let mut seen = HashSet::new();
+                highlights.iter().map(|h| h.pubkey.clone()).filter(|p| seen.insert(p.clone())).collect()
+            };
+            post(Msg::Feed { highlights, circle });
+            // Names (in batches: relays cap how many authors one request may
+            // name) and trust, side by side.
+            let names = async {
+                for chunk in authors.chunks(100).take(FEED_RENDER / 100) {
+                    post(Msg::FeedNames(session.names(chunk).await));
+                }
+            };
+            let (_, trust) = tokio::join!(names, session.trusted_authors(&authors));
+            boris_nostr::log(|| format!("STAGE feed trust: {:?}, {} trusted, {:.1}s", trust.source, trust.pubkeys.len(), t.elapsed().as_secs_f64()));
+            post(Msg::FeedTrust(trust));
+        });
+    }
+
+    /// Renders the feed's cards: quote, comment, who · when · where.
+    fn render_feed(&self) {
+        let Some(e) = self.explore_ui() else { return };
+        let me = self.ivars().state.borrow().session.as_ref().map(|s| s.public_key().to_hex());
+        let text = NSMutableAttributedString::new();
+        let (shown, _total, hidden_untrusted, summary) = {
+            let state = self.ivars().state.borrow();
+            let x = &state.explore;
+            let checking = x.trust.source == boris_nostr::TrustSource::Unknown;
+            let mut shown = 0;
+            let mut hidden_untrusted = 0;
+            let para = objc2_app_kit::NSMutableParagraphStyle::new();
+            para.setHeadIndent(16.0);
+            para.setParagraphSpacing(3.0);
+            // Comment and who · when · where line up under the quote.
+            let under = objc2_app_kit::NSMutableParagraphStyle::new();
+            under.setFirstLineHeadIndent(16.0);
+            under.setHeadIndent(16.0);
+            under.setParagraphSpacing(3.0);
+            for (idx, h) in x.highlights.iter().enumerate() {
+                let level = level_of(&h.pubkey, me.as_deref(), &x.circle);
+                if !x.show.shows(level) {
+                    continue;
+                }
+                if level == render::Level::Everyone && x.show.trusted && (checking || !x.trust.pubkeys.contains(&h.pubkey)) {
+                    hidden_untrusted += 1;
+                    continue;
+                }
+                if shown >= FEED_RENDER {
+                    break;
+                }
+                shown += 1;
+                let start = text.length();
+                let link = format!("boris-feed:{idx}");
+                append(&text, "\u{258D} ", &render::body_font(16.0), &level.color(), None);
+                let quote = h.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                append(&text, &format!("{quote}\n"), &render::body_font(16.0), &NSColor::labelColor(), Some(&link));
+                let quote_end = text.length();
+                if let Some(c) = h.comment.as_deref().filter(|c| !c.trim().is_empty()) {
+                    append(&text, &format!("{}\n", c.trim()), &NSFont::systemFontOfSize(13.0), &NSColor::secondaryLabelColor(), None);
+                }
+                let who = match level {
+                    render::Level::Mine => "You".to_string(),
+                    _ => x.names.get(&h.pubkey).cloned().unwrap_or_else(|| format!("{}\u{2026}", &h.pubkey[..8.min(h.pubkey.len())])),
+                };
+                let mut meta = vec![who, age(h.created_at)];
+                let source = source_label(&h.source);
+                if !source.is_empty() {
+                    meta.push(source);
+                }
+                append(&text, &format!("{}\n\n", meta.join(" \u{00B7} ")), &NSFont::systemFontOfSize(11.0), &NSColor::tertiaryLabelColor(), Some(&link));
+                unsafe {
+                    text.addAttribute_value_range(objc2_app_kit::NSParagraphStyleAttributeName, &para, NSRange::new(start, quote_end - start));
+                    text.addAttribute_value_range(objc2_app_kit::NSParagraphStyleAttributeName, &under, NSRange::new(quote_end, text.length() - quote_end));
+                }
+            }
+            let summary = match x.trust.source {
+                _ if !x.show.everyone || !x.show.trusted => String::new(),
+                boris_nostr::TrustSource::Unknown => "checking trust\u{2026}".into(),
+                boris_nostr::TrustSource::WotRelays(n) => format!("trusted via {n} WoT relay{}", if n == 1 { "" } else { "s" }),
+                boris_nostr::TrustSource::FollowsOfFollows => "trusted via follows of follows (WoT relays down)".into(),
+            };
+            (shown, x.highlights.len(), hidden_untrusted, summary)
+        };
+        if shown == 0 {
+            let syncing = self.ivars().state.borrow().explore.syncing;
+            let msg = if syncing {
+                "Loading highlights\u{2026}"
+            } else if hidden_untrusted > 0 {
+                "No trusted highlights to show yet."
+            } else {
+                "No highlights to show. Try turning on more of Mine \u{00B7} Following \u{00B7} Everyone."
+            };
+            append(&text, msg, &NSFont::systemFontOfSize(13.0), &NSColor::secondaryLabelColor(), None);
+        }
+        let mut info = format!("{shown} highlight{}", if shown == 1 { "" } else { "s" });
+        if hidden_untrusted > 0 {
+            info.push_str(&format!(" \u{00B7} {hidden_untrusted} untrusted hidden"));
+        }
+        if !summary.is_empty() {
+            info.push_str(&format!(" \u{00B7} {summary}"));
+        }
+        // Keep the scroll position across refreshes.
+        let origin = e.text.enclosingScrollView().map(|s| s.contentView().bounds().origin);
+        if let Some(storage) = unsafe { e.text.textStorage() } {
+            storage.setAttributedString(&text);
+        }
+        if let (Some(origin), Some(scroll)) = (origin, e.text.enclosingScrollView()) {
+            scroll.contentView().scrollToPoint(origin);
+            scroll.reflectScrolledClipView(&scroll.contentView());
+        }
+        e.info.setStringValue(&ns(&info));
+        e.info.setToolTip(Some(&ns(&info)));
+    }
+
+    /// The right-hand column while the feed is up: what the colours mean.
+    fn show_feed_panel(&self) {
+        let text = NSMutableAttributedString::new();
+        let heading = NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightSemibold });
+        append(&text, "Explore\n\n", &heading, &NSColor::secondaryLabelColor(), None);
+        for (level, label) in [(render::Level::Mine, "Yours"), (render::Level::Following, "People you follow"), (render::Level::Everyone, "Everyone else")] {
+            append(&text, "\u{258D} ", &NSFont::systemFontOfSize(14.0), &level.color(), None);
+            append(&text, &format!("{label}\n"), &NSFont::systemFontOfSize(13.0), &NSColor::labelColor(), None);
+        }
+        let source = self.ivars().state.borrow().explore.trust.source;
+        let how = match source {
+            boris_nostr::TrustSource::FollowsOfFollows => "The WoT relays can't be reached right now, so people followed by people you follow count as trusted.",
+            _ => "Trusted means the WoT relays (wot.dergigi.com, wot.rejecttheframe.xyz) carry the author's posts. If both are down, people followed by people you follow count instead.",
+        };
+        append(
+            &text,
+            &format!("\nClick a highlight to read it in place.\n\n{how}\n"),
+            &NSFont::systemFontOfSize(12.0),
+            &NSColor::secondaryLabelColor(),
+            None,
+        );
+        self.ui(|ui| {
+            if let Some(storage) = unsafe { ui.panel.textStorage() } {
+                storage.setAttributedString(&text);
+            }
+        });
+    }
+
+    /// Opens a feed highlight's source, scrolled to the quote and focused.
+    /// The source is looked for on the highlight's relay hint; a note with no
+    /// hint is looked for on its author's relays too.
+    fn open_feed_highlight(&self, idx: usize) {
+        let Some(h) = self.ivars().state.borrow().explore.highlights.get(idx).cloned() else { return };
+        let needs_author_hint = h.source_hint.is_none() && matches!(h.source, boris_core::events::HighlightSource::Event(_));
+        let session = self.ivars().state.borrow().session.clone();
+        if let (true, Some(author), Some(session)) = (needs_author_hint, h.authors.first().cloned(), session) {
+            self.set_status("Finding the note\u{2026}");
+            spawn(async move {
+                let hint = session.hint_for_author(&author).await;
+                post(Msg::OpenFeedHighlight { highlight: h, hint });
+            });
+            return;
+        }
+        let hint = h.source_hint.clone();
+        self.open_highlight_source(h, hint);
+    }
+
+    fn open_highlight_source(&self, h: Highlight, hint: Option<String>) {
+        let Some(mut item) = item_for_source(&h.source) else {
+            self.set_status("This highlight doesn't say where it's from");
+            return;
+        };
+        item.relay_hint = hint;
+        // Already have the event: no need to fetch it by id.
+        self.ivars().state.borrow_mut().focus_link = Some((item.key(), h.event_id.clone(), true));
+        self.open_linked_item(item);
+        let gen = self.ivars().state.borrow().gen;
+        self.handle(Msg::LinkedHighlight { gen, highlight: h });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Construction
 // ---------------------------------------------------------------------------
 
@@ -1105,7 +1519,7 @@ impl Controller {
         let highlight_button = {
             // Drawn as our own pill (a filled box) rather than a tinted system
             // button: system bezel colours turn grey whenever the window isn't
-            // frontmost. Solid purple, white text, soft shadow — legible over text.
+            // frontmost. Solid cyan (your colour), white text, soft shadow — legible over text.
             let target: &AnyObject = self;
             let button = match NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("highlighter"), Some(&ns("Highlight"))) {
                 Some(image) => unsafe {
@@ -1127,7 +1541,7 @@ impl Controller {
             pill.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
             pill.setBorderWidth(0.0);
             pill.setCornerRadius(h / 2.0);
-            pill.setFillColor(&NSColor::systemPurpleColor());
+            pill.setFillColor(&render::mine_color());
             pill.setContentViewMargins(NSSize::new(0.0, 0.0));
             pill.setFrame(rect(0.0, 0.0, w, h));
             let shadow = objc2_app_kit::NSShadow::new();
@@ -1168,7 +1582,8 @@ impl Controller {
         let sidebar_item = NSSplitViewItem::sidebarWithViewController(&view_controller(mtm, &sidebar));
         sidebar_item.setMinimumThickness(240.0);
         sidebar_item.setMaximumThickness(460.0);
-        let reader_item = NSSplitViewItem::splitViewItemWithViewController(&view_controller(mtm, &reader_scroll));
+        let middle = self.build_explore(mtm, &reader_scroll);
+        let reader_item = NSSplitViewItem::splitViewItemWithViewController(&view_controller(mtm, &middle));
         reader_item.setMinimumThickness(420.0);
         let panel_item = NSSplitViewItem::inspectorWithViewController(&view_controller(mtm, &panel_scroll));
         panel_item.setMinimumThickness(220.0);
@@ -1461,8 +1876,10 @@ impl Controller {
                     state.feed = Some(feed);
                 }
                 let pending = self.ivars().state.borrow_mut().pending_link.take();
-                if let Some(item) = pending {
-                    self.open_linked_item(item);
+                match pending {
+                    Some(item) => self.open_linked_item(item),
+                    // Boris opens to the highlight feed.
+                    None => self.show_feed(),
                 }
                 self.set_status(&format!("{}…{} · loading list", &npub[..12.min(npub.len())], &npub[npub.len().saturating_sub(4)..]));
             }
@@ -1502,6 +1919,35 @@ impl Controller {
             Msg::List(Err(e)) => self.set_status(&format!("Couldn't load your list: {e}")),
             Msg::Document { gen, result } => self.on_document(gen, result),
             Msg::HighlightPublished { gen, pending, result } => self.on_highlight_published(gen, pending, result),
+            Msg::Feed { highlights, circle } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.explore.highlights = highlights;
+                    state.explore.circle = circle;
+                }
+                self.render_feed();
+            }
+            Msg::OpenFeedHighlight { highlight, hint } => {
+                // Still on the feed (the user didn't open something else meanwhile).
+                if self.ivars().state.borrow().explore.visible {
+                    self.open_highlight_source(highlight, hint);
+                }
+            }
+            Msg::FeedNames(names) => {
+                self.ivars().state.borrow_mut().explore.names.extend(names);
+                self.render_feed();
+            }
+            Msg::FeedTrust(trust) => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.explore.trust = trust;
+                    state.explore.syncing = false;
+                }
+                self.render_feed();
+                if self.ivars().state.borrow().explore.visible {
+                    self.show_feed_panel();
+                }
+            }
             Msg::LinkedHighlight { gen, highlight } => {
                 {
                     let mut state = self.ivars().state.borrow_mut();
@@ -1960,6 +2406,9 @@ impl Controller {
     /// Never leave the reader empty: reopen the last item read (or the
     /// newest). With nothing to read, make sure the sidebar is visible.
     fn ensure_something_shown(&self) {
+        if self.ivars().state.borrow().explore.visible {
+            return;
+        }
         let (has_current, items) = {
             let state = self.ivars().state.borrow();
             (state.current.is_some(), state.view.iter().map(|&n| state.items[n].key()).collect::<Vec<_>>())
@@ -1984,6 +2433,33 @@ impl Controller {
     }
 
     fn snapshot(&self, path: &str) {
+        // Development: BORIS_DEV_FEED_OPEN=n opens the feed's n-th card at the first snapshot.
+        if let (Some(n), true) = (std::env::var("BORIS_DEV_FEED_OPEN").ok().and_then(|v| v.parse::<usize>().ok()), path.ends_with("-0.png")) {
+            let idx = {
+                // Card n in feed order = the n-th "boris-feed:" link target.
+                let storage = self.explore_ui().and_then(|e| unsafe { e.text.textStorage() });
+                storage.and_then(|st| {
+                    let mut found = Vec::new();
+                    let mut at = 0;
+                    while at < st.length() {
+                        let mut range = NSRange::new(0, 0);
+                        let v = unsafe { st.attribute_atIndex_effectiveRange(objc2_app_kit::NSLinkAttributeName, at, &mut range) };
+                        if let Some(u) = v.and_then(|v| v.downcast::<NSURL>().ok()).and_then(|u| u.absoluteString()) {
+                            if let Some(i) = u.to_string().strip_prefix("boris-feed:").and_then(|i| i.parse::<usize>().ok()) {
+                                if found.last() != Some(&i) {
+                                    found.push(i);
+                                }
+                            }
+                        }
+                        at = (range.location + range.length).max(at + 1);
+                    }
+                    found.get(n).copied()
+                })
+            };
+            if let Some(idx) = idx {
+                self.open_feed_highlight(idx);
+            }
+        }
         // Development: BORIS_DEV_RELAYS opens and snapshots the Relays window.
         if std::env::var("BORIS_DEV_RELAYS").is_ok() {
             if self.ivars().state.borrow().relays_window.is_none() {
@@ -2007,7 +2483,28 @@ impl Controller {
             }
             return;
         }
-        self.ui(|ui| write_snapshot(&ui.window, path));
+        self.ui(|ui| {
+            boris_nostr::log(|| format!("snapshot {path}: key window = {}", ui.window.isKeyWindow()));
+            if std::env::var("BORIS_DEV_HIT_CHIPS").is_ok() {
+                let chips = self.explore_ui().map(|e| e.levels).unwrap_or_default();
+                for c in chips {
+                    let f = c.chip.frame();
+                    let centre = NSPoint::new(f.origin.x + f.size.width / 2.0, f.origin.y + f.size.height / 2.0);
+                    let Some(header) = (unsafe { c.chip.superview() }) else { continue };
+                    // hitTest takes a point in the receiver's superview's coordinates.
+                    let outer = unsafe { header.superview() };
+                    let p = header.convertPoint_toView(centre, outer.as_deref());
+                    let hit = header.hitTest(p);
+                    let is_button = hit.as_deref().is_some_and(|v| std::ptr::eq(v, &**c.button as &NSView));
+                    boris_nostr::log(|| format!("chip {} hit button: {is_button}", c.button.tag()));
+                }
+                // ...and click Following, to check the toggle.
+                if let Some(c) = self.explore_ui().and_then(|e| e.levels.get(1).cloned()) {
+                    unsafe { c.button.performClick(None) };
+                }
+            }
+            write_snapshot(&ui.window, path)
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -2021,6 +2518,7 @@ impl Controller {
 
     /// Opens any item — a reading-list row, or a transient one from a link.
     fn open_entry(&self, item: ReadingItem) {
+        self.hide_feed();
         if self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.item.key() == item.key()) {
             return;
         }
@@ -2348,6 +2846,7 @@ impl Controller {
         let strength = cur.focus_strength;
         cur.anchors = anchors.clone();
         let show = state.highlight_show;
+        let circle = state.explore.circle.clone();
         drop(state);
         self.ui(|ui| {
             if let Some(storage) = unsafe { ui.reader.textStorage() } {
@@ -2360,7 +2859,8 @@ impl Controller {
                         if r.location + r.length <= storage.length() {
                             let s = if focused.as_deref() == Some(h.event_id.as_str()) { strength } else { 0.0 };
                             let mine = me.as_deref() == Some(h.pubkey.as_str());
-                            render::apply_highlight(&storage, r, mine, s, show.tints(mine));
+                            let level = level_of(&h.pubkey, me.as_deref(), &circle);
+                            render::apply_highlight(&storage, r, level, s, show.tints(mine));
                         }
                     }
                 }
@@ -2470,6 +2970,7 @@ impl Controller {
                 ItemTarget::Event { id } => boris_core::events::HighlightSource::Event(id.clone()),
             },
             authors: author.into_iter().collect(),
+            source_hint: None,
         };
         if let Some(cur) = self.ivars().state.borrow_mut().current.as_mut() {
             cur.highlights.get_or_insert_with(Vec::new).push(placeholder);
@@ -2691,6 +3192,7 @@ impl Controller {
                 return;
             }
             let show = state.highlight_show;
+            let circle = state.explore.circle.clone();
             let me = state.session.as_ref().map(|s| s.public_key().to_hex());
             let Some(cur) = state.current.as_mut() else { return };
             if cur.fade_token != token {
@@ -2700,23 +3202,25 @@ impl Controller {
             let Some(id) = cur.focused.clone() else { return };
             let found = cur.highlights.as_ref().and_then(|hs| hs.iter().position(|h| h.event_id == id));
             let Some(i) = found else { return };
-            let mine = cur.highlights.as_ref().is_some_and(|hs| me.as_deref() == Some(hs[i].pubkey.as_str()));
+            let author = cur.highlights.as_ref().map(|hs| hs[i].pubkey.clone()).unwrap_or_default();
+            let mine = me.as_deref() == Some(author.as_str());
+            let level = level_of(&author, me.as_deref(), &circle);
             let range = cur.anchors.get(i).copied().flatten();
             if strength <= 0.0 {
                 cur.focused = None; // done: the column's quote returns to normal too
             }
-            range.map(|r| (r, mine, show.tints(mine)))
+            range.map(|r| (r, level, show.tints(mine)))
         };
         if strength <= 0.0 {
             self.apply_highlights();
             return;
         }
         // Repaint only the fading passage.
-        if let Some((range, mine, visible)) = target {
+        if let Some((range, level, visible)) = target {
             self.ui(|ui| {
                 if let Some(storage) = unsafe { ui.reader.textStorage() } {
                     if range.location + range.length <= storage.length() {
-                        render::apply_highlight(&storage, range, mine, strength, visible);
+                        render::apply_highlight(&storage, range, level, strength, visible);
                     }
                 }
             });
@@ -2788,11 +3292,18 @@ impl Controller {
             // Whitespace tidied for display (older highlights may carry doubled spaces).
             let quote = format!("\u{201C}{}\u{201D}\n", h.text.split_whitespace().collect::<Vec<_>>().join(" "));
             let link = anchors.get(i).copied().flatten().map(|_| format!("boris-highlight:{i}"));
-            let level = if mine { NSColor::systemPurpleColor() } else { NSColor::systemOrangeColor() };
+            let circle = self.ivars().state.borrow().explore.circle.clone();
+            let level = level_of(&h.pubkey, me.as_deref(), &circle).color();
             append(&text, "\u{258D} ", &NSFont::systemFontOfSize(14.0), &level, None);
             let quote_color = if focused.as_deref() == Some(h.event_id.as_str()) { NSColor::labelColor() } else { NSColor::secondaryLabelColor() };
             append(&text, &quote, &render::body_font(14.0), &quote_color, link.as_deref());
-            let who = if mine { "You" } else { "Following" };
+            let who = if mine {
+                "You"
+            } else if self.ivars().state.borrow().explore.circle.contains(&h.pubkey) {
+                "Following"
+            } else {
+                "Not followed"
+            };
             let date = chrono::DateTime::from_timestamp(h.created_at, 0).map(|d| d.format("%b %-d, %Y").to_string()).unwrap_or_default();
             let note = if link.is_none() { " · not found in this version" } else { "" };
             let mut meta = format!("{who} · {date}{note}\n");
@@ -2825,6 +3336,14 @@ impl Controller {
                 ui.reader.setTextContainerInset(NSSize::new(inset, READER_VERTICAL_INSET));
             }
         });
+        let feed = self.ivars().state.borrow().explore_ui.as_ref().map(|e| e.text.clone());
+        if let Some(text) = feed {
+            let width = text.enclosingScrollView().map(|s| s.frame().size.width).unwrap_or(text.frame().size.width);
+            let inset = ((width - COLUMN_WIDTH) / 2.0).max(28.0);
+            if (text.textContainerInset().width - inset).abs() > 0.5 {
+                text.setTextContainerInset(NSSize::new(inset, 20.0));
+            }
+        }
         self.layout_audio_cards();
     }
 
@@ -3110,11 +3629,205 @@ const FADE_STEP: Duration = Duration::from_millis(100);
 const READER_VERTICAL_INSET: f64 = 26.0;
 
 const THEME_ITEM: &str = "BorisTheme";
+const EXPLORE_ITEM: &str = "BorisExplore";
+
+/// Toolbar button (next to the sidebar toggle) that shows the Explore feed.
+fn explore_toolbar_item(target: &Controller) -> Retained<objc2_app_kit::NSToolbarItem> {
+    let item = objc2_app_kit::NSToolbarItem::initWithItemIdentifier(objc2_app_kit::NSToolbarItem::alloc(mtm()), &ns(EXPLORE_ITEM));
+    item.setLabel(&ns("Explore"));
+    item.setToolTip(Some(&ns("Explore highlights (\u{21E7}\u{2318}E)")));
+    // A little larger than the other toolbar symbols: it's the way home.
+    let large = objc2_app_kit::NSImageSymbolConfiguration::configurationWithScale(objc2_app_kit::NSImageSymbolScale::Large);
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("sparkles"), Some(&ns("Explore highlights")))
+        .and_then(|i| i.imageWithSymbolConfiguration(&large));
+    item.setImage(image.as_deref());
+    unsafe {
+        item.setTarget(Some(target));
+        item.setAction(Some(sel!(showExplore:)));
+    }
+    item
+}
 const HL_NAV_ITEM: &str = "BorisHighlightNav";
 const HL_COUNT_ITEM: &str = "BorisHighlightCount";
 const HL_TOGGLE_ITEM: &str = "BorisHighlightToggle";
 const HIDDEN_KEY: &str = "BorisHighlightsHidden";
 const SHOW_KEY: &str = "BorisHighlightsShow";
+const FEED_SHOW_KEY: &str = "BorisFeedShow";
+/// The feed re-syncs this often while it's on screen.
+const FEED_RESYNC_SECS: i64 = 120;
+/// Cards rendered at once (newest first).
+const FEED_RENDER: usize = 400;
+
+/// Explore: the highlight feed shown in the middle column.
+#[derive(Default)]
+struct Explore {
+    highlights: Vec<Highlight>,
+    names: std::collections::HashMap<String, String>,
+    trust: boris_nostr::Trust,
+    /// You and the people you follow (hex).
+    circle: HashSet<String>,
+    visible: bool,
+    syncing: bool,
+    /// The full (newest FEED_LIMIT) sync has run this launch.
+    synced_once: bool,
+    last_sync: i64,
+    show: FeedShow,
+}
+
+/// Which levels the feed shows, and whether "Everyone" is limited to trusted authors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FeedShow {
+    mine: bool,
+    following: bool,
+    everyone: bool,
+    trusted: bool,
+}
+
+impl Default for FeedShow {
+    fn default() -> Self {
+        FeedShow { mine: true, following: true, everyone: true, trusted: true }
+    }
+}
+
+impl FeedShow {
+    fn saved() -> Self {
+        let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+        // Development: BORIS_DEV_FEED_SHOW=1111 (mine, following, everyone, trusted).
+        let dev = std::env::var("BORIS_DEV_FEED_SHOW").ok();
+        match dev.or_else(|| defaults.stringForKey(&ns(FEED_SHOW_KEY)).map(|s| s.to_string())) {
+            Some(v) if v.len() == 4 => {
+                let b: Vec<bool> = v.chars().map(|c| c == '1').collect();
+                FeedShow { mine: b[0], following: b[1], everyone: b[2], trusted: b[3] }
+            }
+            _ => FeedShow::default(),
+        }
+    }
+
+    fn save(self) {
+        let v: String = [self.mine, self.following, self.everyone, self.trusted].iter().map(|&b| if b { '1' } else { '0' }).collect();
+        let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+        unsafe { defaults.setObject_forKey(Some(&ns(&v)), &ns(FEED_SHOW_KEY)) };
+    }
+
+    fn shows(self, level: render::Level) -> bool {
+        match level {
+            render::Level::Mine => self.mine,
+            render::Level::Following => self.following,
+            render::Level::Everyone => self.everyone,
+        }
+    }
+}
+
+/// The feed's views.
+#[derive(Clone)]
+struct ExploreUi {
+    reader_scroll: Retained<NSScrollView>,
+    feed: Retained<NSView>,
+    text: Retained<NSTextView>,
+    levels: Vec<LevelChip>,
+    _trusted: Retained<objc2_app_kit::NSSwitch>,
+    info: Retained<NSTextField>,
+}
+
+/// Whose highlight: yours, someone you follow, or anyone else.
+fn level_of(pubkey: &str, me: Option<&str>, circle: &HashSet<String>) -> render::Level {
+    if me == Some(pubkey) {
+        render::Level::Mine
+    } else if circle.contains(pubkey) {
+        render::Level::Following
+    } else {
+        render::Level::Everyone
+    }
+}
+
+/// Where a highlight is from, in a few words.
+fn source_label(source: &boris_core::events::HighlightSource) -> String {
+    use boris_core::events::HighlightSource;
+    match source {
+        HighlightSource::Url(u) => {
+            let rest = u.split("://").nth(1).unwrap_or(u);
+            rest.split(['/', '?', '#']).next().unwrap_or(rest).trim_start_matches("www.").to_string()
+        }
+        HighlightSource::Address(c) => {
+            // The `d` tag is usually a readable slug ("the-beauty-of-ecash").
+            let d = c.splitn(3, ':').nth(2).unwrap_or("");
+            if d.contains('-') && d.len() > 3 {
+                let words: String = d.replace('-', " ").chars().take(70).collect();
+                format!("Article \u{00B7} {words}")
+            } else {
+                "Article".into()
+            }
+        }
+        HighlightSource::Event(_) => "Note".into(),
+        HighlightSource::Unknown => String::new(),
+    }
+}
+
+fn item_for_source(source: &boris_core::events::HighlightSource) -> Option<ReadingItem> {
+    use boris_core::events::HighlightSource;
+    let target = match source {
+        HighlightSource::Url(url) => ItemTarget::Web { url: url.clone() },
+        HighlightSource::Address(c) => ItemTarget::Article { coordinate: c.clone() },
+        HighlightSource::Event(id) => ItemTarget::Event { id: id.clone() },
+        HighlightSource::Unknown => return None,
+    };
+    Some(ReadingItem {
+        target,
+        title: None,
+        description: None,
+        tags: vec![],
+        saved_at: boris_nostr::now(),
+        web_bookmark: None,
+        relay_hint: None,
+        missing: false,
+        position: 0,
+        author: None,
+        event_kind: None,
+        archived: false,
+        archive_reactions: vec![],
+    })
+}
+
+const FEED_LEVELS: [(render::Level, &str); 3] = [(render::Level::Mine, "Mine"), (render::Level::Following, "Following"), (render::Level::Everyone, "Everyone")];
+
+/// One of the feed's level filters: a pill-shaped toggle.
+#[derive(Clone)]
+struct LevelChip {
+    chip: Retained<objc2_app_kit::NSBox>,
+    button: Retained<objc2_app_kit::NSButton>,
+}
+
+/// On: a pill tinted with the level's colour, solid dot, bright text.
+/// Off: an outline only, hollow ring, dim text.
+fn mark_feed_levels(chips: &[LevelChip], show: FeedShow) {
+    for ((level, label), c) in FEED_LEVELS.into_iter().zip(chips) {
+        let on = show.shows(level);
+        let color = level.color();
+        if on {
+            c.chip.setFillColor(&color.colorWithAlphaComponent(0.22));
+            c.chip.setBorderColor(&color.colorWithAlphaComponent(0.7));
+        } else {
+            c.chip.setFillColor(&NSColor::clearColor());
+            c.chip.setBorderColor(&NSColor::separatorColor());
+        }
+        let image = if on { dot_image(&color, label, true) } else { dot_image(&NSColor::secondaryLabelColor(), label, false) };
+        c.button.setImage(image.as_deref());
+        let text_color = if on { NSColor::labelColor() } else { NSColor::tertiaryLabelColor() };
+        let title = NSMutableAttributedString::new();
+        append(&title, label, &NSFont::systemFontOfSize_weight(12.0, unsafe { objc2_app_kit::NSFontWeightMedium }), &text_color, None);
+        c.button.setAttributedTitle(&title);
+        c.button.setToolTip(Some(&ns(&format!("{label}: {}", if on { "shown \u{2014} click to hide" } else { "hidden \u{2014} click to show" }))));
+    }
+}
+
+/// A small dot (filled) or ring (hollow), for the feed's level toggles.
+fn dot_image(color: &NSColor, label: &str, filled: bool) -> Option<Retained<NSImage>> {
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(if filled { "circle.fill" } else { "circle" }), Some(&ns(label)))?;
+    let colors = objc2_foundation::NSArray::from_retained_slice(&[color.retain()]);
+    let config = objc2_app_kit::NSImageSymbolConfiguration::configurationWithPaletteColors(&colors);
+    let small = objc2_app_kit::NSImageSymbolConfiguration::configurationWithPointSize_weight(8.0, unsafe { objc2_app_kit::NSFontWeightRegular });
+    image.imageWithSymbolConfiguration(&config.configurationByApplyingConfiguration(&small))
+}
 
 /// Which highlights are tinted in the text: everyone's, only yours (purple),
 /// only people you follow (orange), or none. Mine/Following also narrow the
@@ -3222,10 +3935,11 @@ const THEME_DEFAULTS_KEY: &str = "BorisTheme";
 
 /// Sidebar toggle on the left; appearance and highlights toggle on the right.
 fn toolbar_identifiers() -> Retained<objc2_foundation::NSArray<NSString>> {
-    let (theme, nav, count, toggle) = (ns(THEME_ITEM), ns(HL_NAV_ITEM), ns(HL_COUNT_ITEM), ns(HL_TOGGLE_ITEM));
+    let (theme, nav, count, toggle, explore) = (ns(THEME_ITEM), ns(HL_NAV_ITEM), ns(HL_COUNT_ITEM), ns(HL_TOGGLE_ITEM), ns(EXPLORE_ITEM));
     unsafe {
         objc2_foundation::NSArray::from_slice(&[
             objc2_app_kit::NSToolbarToggleSidebarItemIdentifier,
+            &*explore,
             objc2_app_kit::NSToolbarFlexibleSpaceItemIdentifier,
             &*count,
             &*nav,
@@ -3299,6 +4013,13 @@ impl Controller {
                 scroll.setBackgroundColor(&color);
             }
         });
+        let feed = self.ivars().state.borrow().explore_ui.as_ref().map(|e| e.text.clone());
+        if let Some(text) = feed {
+            text.setBackgroundColor(&color);
+            if let Some(scroll) = text.enclosingScrollView() {
+                scroll.setBackgroundColor(&color);
+            }
+        }
     }
 
     fn set_dark(&self, dark: bool) {
@@ -3308,6 +4029,11 @@ impl Controller {
         unsafe { defaults.setObject_forKey(Some(&ns(if dark { "dark" } else { "light" })), &ns(THEME_DEFAULTS_KEY)) };
         self.ui(|ui| ui.theme_item.setImage(theme_icon(dark).as_deref()));
         self.apply_paper();
+        let (chips, show) = {
+            let state = self.ivars().state.borrow();
+            (state.explore_ui.as_ref().map(|e| e.levels.clone()).unwrap_or_default(), state.explore.show)
+        };
+        mark_feed_levels(&chips, show);
         // Colours are dynamic system colours; redraw so everything picks them up.
         self.ui(|ui| {
             ui.reader.setNeedsDisplay(true);
@@ -3518,6 +4244,8 @@ fn build_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     next.setTag(2);
 
     let view = submenu(mtm, &bar, "View");
+    add_item(mtm, &view, "Explore Highlights", Some(sel!(showExplore:)), "e", shift_cmd);
+    view.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &view, "Actual Size", Some(sel!(actualSizeText:)), "0", cmd);
     add_item(mtm, &view, "Bigger Text", Some(sel!(biggerText:)), "+", cmd);
     add_item(mtm, &view, "Smaller Text", Some(sel!(smallerText:)), "-", cmd);

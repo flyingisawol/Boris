@@ -3,8 +3,30 @@
 A native macOS nostr reader, plus a browser extension
 that turns any link into a nostr bookmark and is then easily readable from Boris. Compatible with web Boris (read.withboris.com): same event kinds and tags, so all three see the same list and highlights.
 
-h/t Gigi for the seed:
+h/t **Gigi** for the seed:
 https://github.com/nostr-reader/boris
+
+## Fastest way to get started?
+
+Download the binary from the releases page.
+
+## Sign-in
+
+- **Primary:** your `nsec` is stored in the macOS login Keychain (service `com.withboris.native`). It never leaves the machine.
+
+The extension has its own copy of the key, encrypted with a passphrase
+(NIP-49) and unlocked once per browser session (`chrome.storage.session`, memory only).
+
+## Events
+
+| Kind  | Use |
+|-------|-----|
+| 39701 | Web bookmarks (NIP-B0): the main reading list. `d` = URL without scheme. |
+| 10003 / 30003 / 30001 | NIP-51 bookmark lists (public + encrypted private items) |
+| 30023 | Long-form articles |
+| 9802  | Highlights (NIP-84), queried by `r` (URL) or `a` (article) |
+| 5     | Deletions (NIP-09): removing a bookmark, or Undo in the extension |
+| 10002 | Relay lists (NIP-65): your relays, plus authors' relays when fetching their articles |
 
 ## Layout
 
@@ -69,26 +91,6 @@ UI, and a different renderer (e.g. GPUI) could reuse everything above it.
 Anchoring tolerates whitespace, curly/straight quotes, dashes and case, and uses
 a highlight's `context` tag to pick the right occurrence of a repeated phrase.
 
-## Sign-in
-
-- **Primary:** your `nsec` (or `ncryptsec` + password), stored in the macOS
-  login Keychain (service `com.withboris.native`). Never leaves the Mac.
-- **Secondary (planned):** Amber or another remote signer via a `nostrconnect://` QR code.
-
-The extension has its own copy of the key, encrypted with a passphrase
-(NIP-49) and unlocked once per browser session (`chrome.storage.session`, memory only).
-
-## Events
-
-| Kind  | Use |
-|-------|-----|
-| 39701 | Web bookmarks (NIP-B0): the main reading list. `d` = URL without scheme. |
-| 10003 / 30003 / 30001 | NIP-51 bookmark lists (public + encrypted private items) |
-| 30023 | Long-form articles |
-| 9802  | Highlights (NIP-84), queried by `r` (URL) or `a` (article) |
-| 5     | Deletions (NIP-09): removing a bookmark, or Undo in the extension |
-| 10002 | Relay lists (NIP-65): your relays, plus authors' relays when fetching their articles |
-
 ## Build & run
 
 ```sh
@@ -124,8 +126,19 @@ articles) are read-only.
 **When the app fetches:** at launch (local list instantly, then a progressive
 sync), continuously via a live subscription to the user's bookmark events
 (so links saved in the extension appear within seconds), after waking from
-sleep, every 15 minutes as a safety net, and on ⌘R. File → Relay Status…
-shows every relay's role and connection state.
+sleep, every 15 minutes as a safety net, and on ⌘R.
+
+**Relay settings** (⌘, or File → Relays…) are Boris-only: they never publish
+a relay list (kind 10002). Each relay can be switched off, or read/write
+toggled; relays can be added, removed one at a time or all at once, and the
+defaults restored. Relay hints and other authors' relays are used read-only,
+for that one lookup, and dropped after 5 idle minutes.
+
+**Explore** (the screen Boris opens to; ✨ next to the sidebar button, or ⇧⌘E) is a feed of the newest 1,000
+highlights from your read relays, in three levels: yours (cyan), people you
+follow (orange) and everyone else (purple). "Trusted" limits everyone else to
+authors the WoT relays (`wot.dergigi.com`, `wot.rejecttheframe.xyz`) carry;
+if both are unreachable, people followed by people you follow count instead.
 
 ### Browser extension on LibreWolf / Firefox
 
@@ -145,13 +158,17 @@ otherwise:
 | `BORIS_DEV_SELECT=N` | Open row N when the list loads |
 | `BORIS_DEV_SNAPSHOT=/tmp/x` | Write window PNGs (`/tmp/x-0.png` …) at 6s/14s/24s |
 | `BORIS_DEBUG=1` | Log relay query counts and timings |
+| `BORIS_DEV_FEED_SHOW=1111` | Explore levels for this run: mine, following, everyone, trusted |
+| `BORIS_DEV_FEED_OPEN=N` | Open Explore card N at the first snapshot |
+| `BORIS_DEV_RELAYS=1` | Open and snapshot the Relays window |
+| `BORIS_DEV_MINE_COLOR=cyan\|teal\|#rrggbb` | Try another colour for your highlights |
 
 Unsigned rebuilds change the binary's signature, so macOS may ask once per
 build to let Boris read its Keychain item. A Developer ID build only asks once.
 
 ## Shortcuts
 
-⌘N save link · ⌘L light/dark · ⌥⌘P play/pause audio · ⌘R refresh · ⇧⌘O open original · ⌘⌫ remove ·
+⇧⌘E Explore · ⌘, relays · ⌃⌘H cycle highlight display · ⌘N save link · ⌘L light/dark · ⌥⌘P play/pause audio · ⌘R refresh · ⇧⌘O open original · ⌘⌫ remove ·
 ⌘F find · ⌘+ / ⌘- / ⌘0 text size · ⌃⌘S sidebar · ⌥⌘I highlights panel
 
 The toolbar has buttons for the sidebar (left), light/dark, and the highlights
@@ -161,10 +178,10 @@ follows the system appearance.
 ## Status
 
 Done: reading list (web bookmarks + NIP-51 lists, private items, deletions,
-offline cache), reader for web and long-form with images, highlights shown and
-anchored (yours / everyone), save and remove links, extension with shortcut,
-right-click save and Undo.
+offline cache), reader for web and long-form with images, highlights created,
+shown and anchored (yours / people you follow), Explore highlight feed with
+web-of-trust filter, archive, relay settings, save and remove links,
+extension with shortcut, right-click save and Undo.
 
-Next: create highlights from a selection, mark as read / archive, friends
-highlight level (contacts), Amber via nostrconnect, settings sync (NIP-78),
+Next: Amber via nostrconnect, settings sync (NIP-78),
 text-to-speech, removing NIP-51 list items, Firefox/Safari extension builds.
