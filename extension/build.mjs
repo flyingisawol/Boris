@@ -1,6 +1,6 @@
 // Builds the extension for both browser families:
-//   dist/chrome   — Chrome, Brave, Arc, Edge (load unpacked)
-//   dist/firefox  — Firefox, LibreWolf (plus dist/boris-save-firefox.xpi)
+//   dist/chrome   — Chrome, Brave, Arc, Edge (load unpacked; plus dist/boris-browser-extension-chrome.zip)
+//   dist/firefox  — Firefox, LibreWolf (plus dist/boris-browser-extension-firefox.xpi)
 import { build } from 'esbuild'
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
@@ -47,5 +47,9 @@ for (const [name, manifest] of Object.entries(targets)) {
   console.log(`built ${out}`)
 }
 // A .xpi is a zip of the extension's files (manifest at the root).
-execFileSync('zip', ['-qr', '../boris-save-firefox.xpi', '.'], { cwd: 'dist/firefox' })
-console.log('built dist/boris-save-firefox.xpi')
+execFileSync('zip', ['-qr', '../boris-browser-extension-firefox.xpi', '.'], { cwd: 'dist/firefox' })
+console.log('built dist/boris-browser-extension-firefox.xpi')
+// Chrome/Brave/Edge/Arc: unzip, then "Load unpacked" (off-store .crx files
+// are blocked on macOS and Windows).
+execFileSync('zip', ['-qr', '../boris-browser-extension-chrome.zip', '.'], { cwd: 'dist/chrome' })
+console.log('built dist/boris-browser-extension-chrome.zip')

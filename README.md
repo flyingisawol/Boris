@@ -1,4 +1,4 @@
-# Boris for macOS (native, Rust)
+# Boris. Native macOS Nostr Reader.
 
 A native macOS nostr reader, plus a browser extension
 that turns any link into a nostr bookmark and is then easily readable from Boris. Compatible with web Boris (read.withboris.com): same event kinds and tags, so all three see the same list and highlights.
@@ -12,10 +12,58 @@ Download the binary from the releases page.
 
 ## Sign-in
 
-- **Primary:** your `nsec` is stored in the macOS login Keychain (service `com.withboris.native`). It never leaves the machine.
+Your `nsec` is stored in the macOS login Keychain (service `com.withboris.native`). It never leaves the machine.
 
 The extension has its own copy of the key, encrypted with a passphrase
 (NIP-49) and unlocked once per browser session (`chrome.storage.session`, memory only).
+
+### Browser extension on LibreWolf / Firefox
+
+LibreWolf (like Firefox) only installs signed add-ons permanently unless told
+otherwise:
+
+1. `about:config` → `xpinstall.signatures.required` → `false`
+2. `about:addons` → ⚙︎ → Install Add-on From File… → `extension/dist/boris-browser-extension-firefox.xpi`
+3. The options page opens: paste your nsec and choose a passphrase.
+4. Shortcut: ⌥⇧B (change at `about:addons` → ⚙︎ → Manage Extension Shortcuts).
+
+### Browser extension on Chrome / Brave / Edge / Arc
+
+Chromium browsers only install store extensions directly, so load it unpacked:
+
+1. Unzip `extension/dist/boris-browser-extension-chrome.zip` somewhere permanent (the browser
+   loads it from that folder, so don't delete it).
+2. `chrome://extensions` (Brave: `brave://extensions`) → turn on **Developer mode**
+   → **Load unpacked** → pick the folder.
+3. The options page opens: paste your nsec and choose a passphrase.
+4. Shortcut: ⌥⇧B (change at `chrome://extensions/shortcuts`).
+
+Same code as the Firefox build, publishing to the same relays.
+
+## Shortcuts
+
+⌘N save link · ⌘L light/dark · ⌥⌘P play/pause audio · ⌘R refresh · ⇧⌘O open original · ⌘⌫ remove ·
+⌘F find · ⌘+ / ⌘- / ⌘0 text size · ⌃⌘S sidebar · ⌥⌘I highlights panel
+
+The toolbar has buttons for the sidebar (left), light/dark, and the highlights
+panel (right). The light/dark choice is remembered; until one is made, Boris
+follows the system appearance.
+
+### Relays
+
+`relays.json` (repo root) is shared by the app and the extension, so they
+can't drift apart; however relays are configurable.
+
+In the app, write relays have READ+WRITE capability and everything else is
+READ-only, so writes never go to indexers or paid relays. The user's own
+relays follow their NIP-65 markers; other authors' relays (used to find their
+articles) are read-only.
+
+**When the app fetches:** at launch (local list instantly, then a progressive
+sync), continuously via a live subscription to the user's bookmark events
+(so links saved in the extension appear within seconds), after waking from
+sleep, every 15 minutes as a safety net, and on ⌘R. File → Relay Status…
+shows every relay's role and connection state.
 
 ## Events
 
@@ -74,50 +122,10 @@ note opening; run it twice to compare a cold and a warm store.
 ## Build & run
 
 ```sh
-cargo test --workspace            # core, reader, nostr
-cargo run -p boris-mac            # debug app
-./scripts/bundle.sh               # target/Boris.app (ad-hoc signed)
-BORIS_SIGN_IDENTITY="Developer ID Application: …" ./scripts/bundle.sh
-
 cd extension && npm install && npm run build && npm test
-# LibreWolf/Firefox: install extension/dist/boris-save-firefox.xpi (see below)
+# LibreWolf/Firefox: install extension/dist/boris-browser-extension-firefox.xpi (see below)
 # Chrome/Brave/Arc:  chrome://extensions → Developer mode → Load unpacked → extension/dist/chrome
 ```
 
 The extension test also writes `crates/boris-core/tests/fixtures/extension_bookmark.json`,
 an event signed by the extension code, which the Rust interop test parses.
-
-### Relays
-
-`relays.json` (repo root) is shared by the app and the extension, so they
-can't drift apart; however relays are configurable.
-
-In the app, write relays have READ+WRITE capability and everything else is
-READ-only, so writes never go to indexers or paid relays. The user's own
-relays follow their NIP-65 markers; other authors' relays (used to find their
-articles) are read-only.
-
-**When the app fetches:** at launch (local list instantly, then a progressive
-sync), continuously via a live subscription to the user's bookmark events
-(so links saved in the extension appear within seconds), after waking from
-sleep, every 15 minutes as a safety net, and on ⌘R. File → Relay Status…
-shows every relay's role and connection state.
-
-### Browser extension on LibreWolf / Firefox
-
-LibreWolf (like Firefox) only installs signed add-ons permanently unless told
-otherwise:
-
-1. `about:config` → `xpinstall.signatures.required` → `false`
-2. `about:addons` → ⚙︎ → Install Add-on From File… → `extension/dist/boris-save-firefox.xpi`
-3. The options page opens: paste your nsec and choose a passphrase.
-4. Shortcut: ⌥⇧B (change at `about:addons` → ⚙︎ → Manage Extension Shortcuts).
-
-## Shortcuts
-
-⌘N save link · ⌘L light/dark · ⌥⌘P play/pause audio · ⌘R refresh · ⇧⌘O open original · ⌘⌫ remove ·
-⌘F find · ⌘+ / ⌘- / ⌘0 text size · ⌃⌘S sidebar · ⌥⌘I highlights panel
-
-The toolbar has buttons for the sidebar (left), light/dark, and the highlights
-panel (right). The light/dark choice is remembered; until one is made, Boris
-follows the system appearance.
