@@ -1,5 +1,3 @@
-<p align="center"><img src="docs/boris.png" alt="Boris" width="128" height="128"></p>
-
 # Boris 
 ## Native macOS Nostr Reader.
 
