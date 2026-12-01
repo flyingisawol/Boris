@@ -6,6 +6,9 @@
 #   2. A valid "Apple Development" certificate (free, via Xcode → Settings →
 #      Accounts → Manage Certificates). It carries a Team ID, which is what the
 #      Keychain keys "Always Allow" on — so one approval survives rebuilds.
+#      For local use only: its name includes your Apple ID email, which ends up
+#      in the app's signature. `scripts/bundle.sh --public` skips it — use that
+#      for anything you publish.
 #   3. A local "Boris Local Signing" certificate. Stable, but it has no Team
 #      ID, so the Keychain falls back to the binary's hash and re-prompts
 #      after every build.
@@ -57,7 +60,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-DEV_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development: / {print $2; exit}')
+DEV_ID=""
+if [ "${1:-}" != "--public" ]; then
+  DEV_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development: / {print $2; exit}')
+fi
 LOCAL_ID=$(security find-identity -p codesigning 2>/dev/null | awk '/"Boris Local Signing"/ {print $2; exit}')
 if [ -n "${BORIS_SIGN_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp -s "$BORIS_SIGN_IDENTITY" "$APP"
