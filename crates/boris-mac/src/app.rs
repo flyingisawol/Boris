@@ -23,7 +23,7 @@ use objc2_app_kit::{
     NSUserInterfaceItemIdentification,
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSControlTextEditingDelegate, NSEventModifierFlags, NSFont,
-    NSImage, NSLineBreakMode, NSMenu, NSMenuItem, NSScrollView, NSSecureTextField, NSSplitViewController, NSSplitViewItem,
+    NSImage, NSLineBreakMode, NSMenu, NSMenuItem, NSScrollView, NSSplitViewController, NSSplitViewItem,
     NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSTextField,
     NSTextFieldCell, NSTextView, NSTextViewDelegate, NSView, NSViewController, NSWindow, NSWindowStyleMask,
     NSWorkspace, NSTextDelegate, NSToolbarDelegate, NSMenuDelegate,
@@ -42,7 +42,7 @@ use crate::render::{self, ns, Rendered, COLUMN_WIDTH};
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime"))
 }
 
@@ -1528,9 +1528,13 @@ impl Controller {
                 None => unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("Highlight"), Some(target), Some(sel!(highlightSelection:)), mtm) },
             };
             button.setBordered(false);
-            button.setContentTintColor(Some(&NSColor::whiteColor()));
+            // Your colour fills the pill; heavy dark-blue text (and icon) sits
+            // on it, and the same dark blue rims the pill.
+            let base = render::mine_color();
+            let deep = base.blendedColorWithFraction_ofColor(0.75, &NSColor::blackColor()).unwrap_or_else(|| base.clone());
+            button.setContentTintColor(Some(&deep));
             let title = NSMutableAttributedString::new();
-            append(&title, "Highlight", &NSFont::systemFontOfSize_weight(12.5, unsafe { objc2_app_kit::NSFontWeightSemibold }), &NSColor::whiteColor(), None);
+            append(&title, "Highlight", &NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightHeavy }), &deep, None);
             button.setAttributedTitle(&title);
             button.setToolTip(Some(&ns("Publish this highlight (\u{21E7}\u{2318}H)")));
             button.sizeToFit();
@@ -1539,15 +1543,16 @@ impl Controller {
             let pill = objc2_app_kit::NSBox::new(mtm);
             pill.setBoxType(objc2_app_kit::NSBoxType::Custom);
             pill.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
-            pill.setBorderWidth(0.0);
+            pill.setBorderWidth(2.0);
+            pill.setBorderColor(&deep);
             pill.setCornerRadius(h / 2.0);
-            pill.setFillColor(&render::mine_color());
+            pill.setFillColor(&base);
             pill.setContentViewMargins(NSSize::new(0.0, 0.0));
             pill.setFrame(rect(0.0, 0.0, w, h));
             let shadow = objc2_app_kit::NSShadow::new();
-            shadow.setShadowColor(Some(&NSColor::blackColor().colorWithAlphaComponent(0.4)));
-            shadow.setShadowOffset(NSSize::new(0.0, -2.0));
-            shadow.setShadowBlurRadius(6.0);
+            shadow.setShadowColor(Some(&NSColor::blackColor().colorWithAlphaComponent(0.5)));
+            shadow.setShadowOffset(NSSize::new(0.0, -3.0));
+            shadow.setShadowBlurRadius(8.0);
             pill.setShadow(Some(&shadow));
             if let Some(content) = pill.contentView() {
                 button.setFrame(rect(0.0, 0.0, w, h));
@@ -1735,21 +1740,39 @@ impl Controller {
             });
             return;
         }
-        match keychain::load() {
-            Ok(Some(keys)) => self.start(keys),
-            Ok(None) => match prompt_for_key(mtm()) {
-                Some(keys) => {
-                    if let Err(e) = keychain::save(&keys) {
-                        alert(mtm(), "Couldn't save your key to the Keychain", &e.to_string());
-                    }
-                    self.start(keys);
+        match keychain::load_any() {
+            Ok(Some(keychain::Stored::Local(keys))) => self.start(keys),
+            Ok(Some(keychain::Stored::Remote(cred))) => match boris_nostr::remote::restore(&cred) {
+                Ok((signer, pubkey)) => self.start_with_signer(pubkey, signer),
+                Err(e) => {
+                    alert(mtm(), "Couldn't reconnect to your remote signer", &e);
+                    self.prompt_and_start();
                 }
-                None => NSApplication::sharedApplication(mtm()).terminate(None),
             },
+            Ok(None) => self.prompt_and_start(),
             Err(e) => {
                 alert(mtm(), "Couldn't read your key from the Keychain", &e.to_string());
                 NSApplication::sharedApplication(mtm()).terminate(None);
             }
+        }
+    }
+
+    /// Asks how to sign in, saves the choice to the Keychain, and starts.
+    fn prompt_and_start(&self) {
+        match crate::signin::prompt_sign_in(mtm()) {
+            Some(crate::signin::Login::Local(keys)) => {
+                if let Err(e) = keychain::save(&keys) {
+                    alert(mtm(), "Couldn't save your key to the Keychain", &e.to_string());
+                }
+                self.start(keys);
+            }
+            Some(crate::signin::Login::Remote(login)) => {
+                if let Err(e) = keychain::save_remote(&login.credential) {
+                    alert(mtm(), "Couldn't save your signer connection to the Keychain", &e.to_string());
+                }
+                self.start_with_signer(login.pubkey, login.signer);
+            }
+            None => NSApplication::sharedApplication(mtm()).terminate(None),
         }
     }
 
@@ -1850,8 +1873,13 @@ impl Controller {
         spawn(async move { load(Session::connect(keys, &data_dir()).await).await });
     }
 
+    fn start_with_signer(&self, pubkey: boris_nostr::PublicKey, signer: boris_nostr::Signer) {
+        self.set_status("Connecting to relays…");
+        spawn(async move { load(Session::connect_with_signer(pubkey, signer, &data_dir()).await).await });
+    }
+
     fn sign_out(&self) {
-        let ok = confirm(mtm(), "Sign out of Boris?", "Your key will be removed from the Keychain. Boris will quit.", "Sign Out");
+        let ok = confirm(mtm(), "Sign out of Boris?", "Your key (or remote signer connection) will be removed from the Keychain. Boris will quit.", "Sign Out");
         if ok {
             if let Err(e) = keychain::forget() {
                 alert(mtm(), "Couldn't remove your key", &e.to_string());
@@ -4042,7 +4070,7 @@ impl Controller {
     }
 }
 
-fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+pub(crate) fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
@@ -4129,35 +4157,6 @@ fn confirm(mtm: MainThreadMarker, title: &str, body: &str, action: &str) -> bool
     a.runModal() == NSAlertFirstButtonReturn
 }
 
-/// Asks for an nsec (or ncryptsec + password). `None` = user chose Quit.
-fn prompt_for_key(mtm: MainThreadMarker) -> Option<Keys> {
-    let mut error: Option<String> = None;
-    loop {
-        let a = NSAlert::new(mtm);
-        a.setMessageText(&ns("Sign in to Boris"));
-        let mut info = "Paste your nsec (or ncryptsec). It's stored only in your macOS Keychain and never leaves this Mac.".to_string();
-        if let Some(e) = &error {
-            info = format!("{e}\n\n{info}");
-        }
-        a.setInformativeText(&ns(&info));
-        a.addButtonWithTitle(&ns("Sign In"));
-        a.addButtonWithTitle(&ns("Quit"));
-        let field = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), rect(0.0, 0.0, 320.0, 24.0));
-        field.setPlaceholderString(Some(&ns("nsec1…")));
-        a.setAccessoryView(Some(&field));
-        a.window().setInitialFirstResponder(Some(&field));
-        if a.runModal() != NSAlertFirstButtonReturn {
-            return None;
-        }
-        let secret = field.stringValue().to_string();
-        let password = if secret.trim().starts_with("ncryptsec1") { prompt_password(mtm) } else { None };
-        match keychain::parse_secret(&secret, password.as_deref()) {
-            Ok(keys) => return Some(keys),
-            Err(e) => error = Some(e.to_string()),
-        }
-    }
-}
-
 /// The shareable link for an item (web URL, or a Nostr link for notes/articles).
 fn item_link(item: &ReadingItem) -> String {
     match &item.target {
@@ -4184,17 +4183,6 @@ fn prompt_comment(mtm: MainThreadMarker, quote: &str) -> Option<String> {
     a.addButtonWithTitle(&ns("Cancel"));
     let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(0.0, 0.0, 360.0, 24.0));
     field.setPlaceholderString(Some(&ns("Your comment")));
-    a.setAccessoryView(Some(&field));
-    a.window().setInitialFirstResponder(Some(&field));
-    (a.runModal() == NSAlertFirstButtonReturn).then(|| field.stringValue().to_string())
-}
-
-fn prompt_password(mtm: MainThreadMarker) -> Option<String> {
-    let a = NSAlert::new(mtm);
-    a.setMessageText(&ns("Password for your ncryptsec"));
-    a.addButtonWithTitle(&ns("Unlock"));
-    a.addButtonWithTitle(&ns("Cancel"));
-    let field = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), rect(0.0, 0.0, 320.0, 24.0));
     a.setAccessoryView(Some(&field));
     a.window().setInitialFirstResponder(Some(&field));
     (a.runModal() == NSAlertFirstButtonReturn).then(|| field.stringValue().to_string())

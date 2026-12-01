@@ -339,6 +339,7 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "qrcode",
  "reqwest",
  "rodio",
  "serde",
@@ -353,6 +354,7 @@ dependencies = [
  "boris-core",
  "futures",
  "nostr",
+ "nostr-connect",
  "nostr-ndb",
  "nostr-sdk",
  "nostrdb",
@@ -2029,6 +2031,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nostr-connect"
+version = "0.45.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94ee36143dc6389b6f00a5bb72e5804e9d0a81e19795e96cd0af4abb76e57398"
+dependencies = [
+ "async-utility",
+ "futures-core",
+ "nostr",
+ "nostr-sdk",
+ "opaquerr",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "nostr-database"
 version = "0.45.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2643,6 +2660,12 @@ dependencies = [
  "memchr",
  "unicase",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quinn"

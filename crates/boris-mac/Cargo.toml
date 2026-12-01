@@ -22,3 +22,4 @@ serde_json.workspace = true
 reqwest = { version = "0.12", default-features = false }
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "mp4", "vorbis", "flac", "wav"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "alloc"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["std"] }

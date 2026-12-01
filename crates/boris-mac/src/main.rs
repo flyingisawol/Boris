@@ -4,7 +4,9 @@ mod app;
 mod audio;
 mod library;
 mod paper;
+mod qr;
 mod render;
+mod signin;
 
 fn main() {
     app::run();

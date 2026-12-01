@@ -17,6 +17,7 @@ tracing.workspace = true
 futures = "0.3"
 nostr-ndb = "0.45"
 nostrdb = "0.9"
+nostr-connect = "0.45"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -11,6 +11,10 @@
 
 pub mod keychain;
 pub mod relays;
+pub mod remote;
+pub mod signer;
+
+pub use signer::Signer;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,7 +28,7 @@ use boris_core::events::{
 use boris_core::{note, Document, Meta};
 use nostr_sdk::prelude::*;
 
-pub use nostr::prelude::Keys;
+pub use nostr::prelude::{Keys, PublicKey};
 
 /// Relays shared with the browser extension (`relays.json` at the repo root):
 /// both publish to the same write set and the app reads from all of them.
@@ -73,6 +77,12 @@ pub enum SessionError {
     Invalid(String),
     #[error("No relay accepted the event: {0}")]
     NotPublished(String),
+}
+
+/// NIP-51 private items, decrypted by `signer` (NIP-04 if legacy, else NIP-44).
+async fn decrypt_with(signer: &Signer, pk: PublicKey, content: &str) -> Option<Vec<Vec<String>>> {
+    let plain = if content.contains("?iv=") { signer.nip04_decrypt(&pk, content).await } else { signer.nip44_decrypt(&pk, content).await }.ok()?;
+    serde_json::from_str(&plain).ok()
 }
 
 fn err(e: impl std::fmt::Display) -> SessionError {
@@ -131,9 +141,27 @@ pub struct Session {
     /// Set once the user's own NIP-65 relays have been added.
     user_relays: Arc<tokio::sync::OnceCell<bool>>,
     pubkey: PublicKey,
-    /// The local signing key (from the Keychain). `None` = read-only session.
-    keys: Option<Keys>,
+    /// Signs for the user: a Keychain key or a remote signer. `None` = read-only.
+    signer: Option<Signer>,
+    /// Decrypted private list items, by ciphertext — a remote signer is asked
+    /// once per list version, not on every list refresh.
+    decrypted: Arc<std::sync::Mutex<HashMap<String, Decrypted>>>,
 }
+
+#[derive(Clone)]
+enum Decrypted {
+    /// Asked the signer; no answer yet.
+    Pending,
+    /// The signer's answer (`None` = it refused or couldn't decrypt).
+    Done(Option<Vec<Vec<String>>>),
+}
+
+/// How long a reading-list refresh waits on a remote signer to decrypt
+/// private items before showing the list without them (the answer is kept
+/// for the next refresh).
+const LIST_DECRYPT_WAIT: Duration = Duration::from_secs(4);
+/// How long editing a list waits for the remote signer.
+const EDIT_DECRYPT_WAIT: Duration = Duration::from_secs(90);
 
 /// Highlights the Explore feed keeps (newest first).
 pub const FEED_LIMIT: usize = 1000;
@@ -314,7 +342,13 @@ impl Session {
     /// Returns immediately: relays connect in the background, and local
     /// reads work right away.
     pub async fn connect(keys: Keys, data_dir: &Path) -> Self {
-        Self::open(keys.public_key(), Some(keys), data_dir).await
+        Self::open(keys.public_key(), Some(Signer::Local(keys)), data_dir).await
+    }
+
+    /// Session that signs through `signer` (e.g. a NIP-46 remote signer)
+    /// for the user `pubkey`.
+    pub async fn connect_with_signer(pubkey: PublicKey, signer: Signer, data_dir: &Path) -> Self {
+        Self::open(pubkey, Some(signer), data_dir).await
     }
 
     /// Read-only session for any public key (no signing, no private items).
@@ -322,9 +356,9 @@ impl Session {
         Self::open(pubkey, None, data_dir).await
     }
 
-    async fn open(pubkey: PublicKey, keys: Option<Keys>, data_dir: &Path) -> Self {
+    async fn open(pubkey: PublicKey, signer: Option<Signer>, data_dir: &Path) -> Self {
         let (client, ndb) = preconnect(data_dir).await;
-        Session { client, ndb, user_relays: Default::default(), pubkey, keys }
+        Session { client, ndb, user_relays: Default::default(), pubkey, signer, decrypted: Default::default() }
     }
 
     pub fn public_key(&self) -> PublicKey {
@@ -336,11 +370,16 @@ impl Session {
     }
 
     pub fn can_sign(&self) -> bool {
-        self.keys.is_some()
+        self.signer.is_some()
     }
 
-    fn signer(&self) -> Result<&Keys, SessionError> {
-        self.keys.as_ref().ok_or_else(|| SessionError::Invalid("Read-only session: add your key to save.".into()))
+    /// Signing goes through a remote signer (NIP-46).
+    pub fn uses_remote_signer(&self) -> bool {
+        self.signer.as_ref().is_some_and(Signer::is_remote)
+    }
+
+    fn signer(&self) -> Result<&Signer, SessionError> {
+        self.signer.as_ref().ok_or_else(|| SessionError::Invalid("Read-only session: add your key to save.".into()))
     }
 
     // -----------------------------------------------------------------------
@@ -596,11 +635,10 @@ impl Session {
             .iter()
             .map(|t| Tag::parse(t.iter().map(String::as_str)).map_err(|e| SessionError::Invalid(e.to_string())))
             .collect::<Result<Vec<_>, _>>()?;
-        let event = EventBuilder::new(Kind::from(template.kind), template.content)
+        let builder = EventBuilder::new(Kind::from(template.kind), template.content)
             .tags(tags)
-            .custom_created_at(Timestamp::from(template.created_at as u64))
-            .finalize(self.signer()?)
-            .map_err(err)?;
+            .custom_created_at(Timestamp::from(template.created_at as u64));
+        let event = self.signer()?.sign(builder).await.map_err(err)?;
         let out = self.client.send_event(&event).await.map_err(err)?;
         if out.success.is_empty() {
             let reasons: Vec<String> = out.failed.values().take(3).cloned().collect();
@@ -616,7 +654,7 @@ impl Session {
     /// The reading list from the local store (instant), with titles already
     /// known locally filled in.
     pub async fn reading_list_local(&self) -> Vec<ReadingItem> {
-        let mut list = self.build_list(self.local(reading_list_filter(self.pubkey)).await);
+        let mut list = self.build_list(self.local(reading_list_filter(self.pubkey)).await).await;
         self.resolve_titles_local(&mut list).await;
         list
     }
@@ -691,7 +729,7 @@ impl Session {
                 }
             }
             if dirty && emitted_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
-                let mut list = self.build_list(events.values().cloned().collect());
+                let mut list = self.build_list(events.values().cloned().collect()).await;
                 self.resolve_titles_local(&mut list).await;
                 if emitted_at.is_none() {
                     log(|| format!("first list: {} items after {:.2}s", list.len(), start.elapsed().as_secs_f64()));
@@ -701,7 +739,7 @@ impl Session {
                 emitted_at = Some(Instant::now());
             }
         }
-        let mut list = self.build_list(events.values().cloned().collect());
+        let mut list = self.build_list(events.values().cloned().collect()).await;
         self.resolve_titles_local(&mut list).await;
         log(|| format!("list complete: {} items from {} relays in {:.2}s", list.len(), asked.len(), start.elapsed().as_secs_f64()));
         if dirty {
@@ -784,10 +822,10 @@ impl Session {
         }
     }
 
-    fn build_list(&self, mut events: Vec<RawEvent>) -> Vec<ReadingItem> {
+    async fn build_list(&self, mut events: Vec<RawEvent>) -> Vec<ReadingItem> {
         for ev in events.iter_mut() {
             if matches!(ev.kind, kind::BOOKMARK_LIST | kind::BOOKMARK_SET | kind::LEGACY_BOOKMARK_SET) && !ev.content.is_empty() {
-                if let Some(private) = self.decrypt_private_tags(&ev.content) {
+                if let Some(private) = self.decrypt_private_tags(&ev.content, LIST_DECRYPT_WAIT).await {
                     ev.tags.extend(private);
                 }
             }
@@ -797,26 +835,55 @@ impl Session {
 
     /// NIP-51 private items: a JSON tag array encrypted to self (NIP-44, or legacy NIP-04).
     /// Encrypts private list items to self, with the scheme the list already uses.
-    fn encrypt_private_tags(&self, tags: &[Vec<String>], legacy_nip04: bool) -> Result<String, SessionError> {
-        let sk = self.signer()?.secret_key();
+    async fn encrypt_private_tags(&self, tags: &[Vec<String>], legacy_nip04: bool) -> Result<String, SessionError> {
+        let signer = self.signer()?;
         let pk = self.public_key();
         let json = serde_json::to_string(tags).map_err(err)?;
-        if legacy_nip04 {
-            nostr::nips::nip04::encrypt(sk, &pk, json).map_err(err)
-        } else {
-            nostr::nips::nip44::encrypt(sk, &pk, json, nostr::nips::nip44::Version::V2).map_err(err)
-        }
+        let content = if legacy_nip04 { signer.nip04_encrypt(&pk, &json).await } else { signer.nip44_encrypt(&pk, &json).await }.map_err(err)?;
+        // We know what it says: no need to ask the signer to decrypt it later.
+        self.decrypted.lock().unwrap().insert(content.clone(), Decrypted::Done(Some(tags.to_vec())));
+        Ok(content)
     }
 
-    fn decrypt_private_tags(&self, content: &str) -> Option<Vec<Vec<String>>> {
-        let sk = self.keys.as_ref()?.secret_key();
-        let pk = self.public_key();
-        let plain = if content.contains("?iv=") {
-            nostr::nips::nip04::decrypt(sk, &pk, content).ok()?
-        } else {
-            nostr::nips::nip44::decrypt(sk, &pk, content).ok()?
+    /// Decrypts private list items. A local key answers at once; a remote
+    /// signer is asked once per ciphertext (in the background), and this waits
+    /// at most `wait` for its answer.
+    async fn decrypt_private_tags(&self, content: &str, wait: Duration) -> Option<Vec<Vec<String>>> {
+        let signer = self.signer.clone()?;
+        if let Signer::Local(_) = signer {
+            return decrypt_with(&signer, self.pubkey, content).await;
+        }
+        let ask = {
+            let mut cache = self.decrypted.lock().unwrap();
+            match cache.get(content) {
+                Some(Decrypted::Done(v)) => return v.clone(),
+                Some(Decrypted::Pending) => false,
+                None => {
+                    cache.insert(content.to_string(), Decrypted::Pending);
+                    true
+                }
+            }
         };
-        serde_json::from_str(&plain).ok()
+        if ask {
+            let (cache, pk, content) = (self.decrypted.clone(), self.pubkey, content.to_string());
+            tokio::spawn(async move {
+                let out = decrypt_with(&signer, pk, &content).await;
+                if out.is_none() {
+                    debug(|| "remote signer couldn't decrypt a private list".into());
+                }
+                cache.lock().unwrap().insert(content, Decrypted::Done(out));
+            });
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(Decrypted::Done(v)) = self.decrypted.lock().unwrap().get(content) {
+                return v.clone();
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Diagnostic: bookmark list events in the local store.
@@ -1243,7 +1310,7 @@ impl Session {
     /// Republishes a list with new public tags / private items (same kind, same d).
     async fn republish_list(&self, list: &RawEvent, public: Vec<Vec<String>>, private: Option<Vec<Vec<String>>>) -> Result<RawEvent, SessionError> {
         let content = match private {
-            Some(items) if !items.is_empty() => self.encrypt_private_tags(&items, list.content.contains("?iv="))?,
+            Some(items) if !items.is_empty() => self.encrypt_private_tags(&items, list.content.contains("?iv=")).await?,
             Some(_) => String::new(),
             None => list.content.clone(),
         };
@@ -1270,7 +1337,7 @@ impl Session {
             if list.content.is_empty() {
                 continue;
             }
-            let Some(items) = self.decrypt_private_tags(&list.content) else { continue };
+            let Some(items) = self.decrypt_private_tags(&list.content, EDIT_DECRYPT_WAIT).await else { continue };
             let (kept, removed) = boris_core::events::tags_without(&items, &item.target);
             if !removed.is_empty() {
                 self.republish_list(&list, list.tags.clone(), Some(kept)).await?;
@@ -1295,7 +1362,13 @@ impl Session {
                     .find(|l| l.kind == *list_kind && l.tag("d").map(str::to_string) == *d)
                     .ok_or_else(|| SessionError::Invalid("The bookmark list is gone.".into()))?;
                 if *private {
-                    let mut items = self.decrypt_private_tags(&list.content).unwrap_or_default();
+                    let mut items = if list.content.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.decrypt_private_tags(&list.content, EDIT_DECRYPT_WAIT)
+                            .await
+                            .ok_or_else(|| SessionError::Invalid("Couldn't decrypt your private bookmarks.".into()))?
+                    };
                     items.extend(entries.iter().cloned());
                     self.republish_list(&list, list.tags.clone(), Some(items)).await.map(|_| ())
                 } else {
@@ -1545,7 +1618,7 @@ mod tests {
         client.add_relay(relay.url().await).capabilities(RelayCapabilities::READ | RelayCapabilities::WRITE).await.unwrap();
         client.connect().and_wait(Duration::from_secs(3)).await;
         let keys = Keys::generate();
-        let session = Session { client, ndb, user_relays: Default::default(), pubkey: keys.public_key(), keys: Some(keys) };
+        let session = Session { client, ndb, user_relays: Default::default(), pubkey: keys.public_key(), signer: Some(Signer::Local(keys)), decrypted: Default::default() };
         (session, relay, dir)
     }
 
@@ -1582,7 +1655,7 @@ mod tests {
     #[tokio::test]
     async fn remove_and_restore_public_and_private_list_entries() {
         let (s, _relay, dir) = setup().await;
-        let private = s.encrypt_private_tags(&[vec!["e".into(), "bb".repeat(32)]], false).unwrap();
+        let private = s.encrypt_private_tags(&[vec!["e".into(), "bb".repeat(32)]], false).await.unwrap();
         s.publish(EventTemplate {
             kind: kind::BOOKMARK_LIST,
             created_at: now() - 10,
@@ -1599,7 +1672,7 @@ mod tests {
         let list = latest_list(&s).await;
         assert!(!has(&list.tags, "e", &"aa".repeat(32)));
         assert!(has(&list.tags, "r", "https://x.com/1"));
-        assert!(has(&s.decrypt_private_tags(&list.content).unwrap(), "e", &"bb".repeat(32)), "private items kept");
+        assert!(has(&s.decrypt_private_tags(&list.content, EDIT_DECRYPT_WAIT).await.unwrap(), "e", &"bb".repeat(32)), "private items kept");
         s.restore(&removal).await.unwrap();
         settle().await;
         assert!(has(&latest_list(&s).await.tags, "e", &"aa".repeat(32)), "undo puts it back");
@@ -1609,16 +1682,34 @@ mod tests {
         assert!(matches!(removal, Removal::ListEntry { private: true, .. }));
         settle().await;
         let list = latest_list(&s).await;
-        assert!(s.decrypt_private_tags(&list.content).unwrap_or_default().is_empty());
+        assert!(s.decrypt_private_tags(&list.content, EDIT_DECRYPT_WAIT).await.unwrap_or_default().is_empty());
         assert!(has(&list.tags, "e", &"aa".repeat(32)) && has(&list.tags, "r", "https://x.com/1"));
         s.restore(&removal).await.unwrap();
         settle().await;
         let list = latest_list(&s).await;
-        assert!(has(&s.decrypt_private_tags(&list.content).unwrap(), "e", &"bb".repeat(32)), "undo restores the private entry");
+        assert!(has(&s.decrypt_private_tags(&list.content, EDIT_DECRYPT_WAIT).await.unwrap(), "e", &"bb".repeat(32)), "undo restores the private entry");
 
         // The reading list reflects it all.
         let reading = s.reading_list_local().await;
         assert_eq!(reading.len(), 3, "{reading:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// With a remote signer, private list items are decrypted by the signer,
+    /// once per ciphertext; later reads come from the cache.
+    #[tokio::test]
+    async fn remote_signer_decrypts_private_items_once() {
+        let (mut s, _relay, dir) = setup().await;
+        let Some(Signer::Local(user)) = s.signer.clone() else { panic!() };
+        let (_signer_relay, link) = remote::tests::run_signer(&user, None).await;
+        s.signer = Some(remote::pair_bunker(&link).await.unwrap().signer);
+
+        let items = vec![vec!["e".to_string(), "cc".repeat(32)]];
+        let content = s.encrypt_private_tags(&items, false).await.unwrap();
+        s.decrypted.lock().unwrap().clear();
+        assert_eq!(s.decrypt_private_tags(&content, EDIT_DECRYPT_WAIT).await, Some(items.clone()), "decrypted by the signer");
+        assert!(matches!(s.decrypted.lock().unwrap().get(&content), Some(Decrypted::Done(Some(_)))), "answer cached");
+        assert_eq!(s.decrypt_private_tags(&content, Duration::ZERO).await, Some(items), "served from cache");
         let _ = std::fs::remove_dir_all(dir);
     }
 

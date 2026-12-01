@@ -1,4 +1,5 @@
-//! Stores the user's secret key in the macOS login Keychain.
+//! Stores the user's secret key — or, for a remote signer, the pairing — in
+//! the macOS login Keychain.
 //!
 //! The key is stored as a generic password (service `com.withboris.native`).
 //! macOS ties access to the app's code signature: once Boris is signed with a
@@ -7,10 +8,13 @@
 use nostr::prelude::FromBech32;
 use nostr::nips::nip49::EncryptedSecretKey;
 use nostr::prelude::{Keys, SecretKey, ToBech32};
+use crate::remote::RemoteCredential;
 use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
 
 const SERVICE: &str = "com.withboris.native";
 const ACCOUNT: &str = "nostr-secret-key";
+/// A remote signer pairing ([`crate::remote::RemoteCredential`] as JSON).
+const REMOTE_ACCOUNT: &str = "nostr-connect";
 const ERR_ITEM_NOT_FOUND: i32 = -25300;
 
 #[derive(Debug, thiserror::Error)]
@@ -56,13 +60,45 @@ pub fn load() -> Result<Option<Keys>, KeyError> {
     }
 }
 
-/// Removes the key from the Keychain (log out).
-pub fn forget() -> Result<(), KeyError> {
-    match delete_generic_password(SERVICE, ACCOUNT) {
-        Ok(()) => Ok(()),
-        Err(e) if e.code() == ERR_ITEM_NOT_FOUND => Ok(()),
+/// Saves a remote signer pairing, replacing any existing one.
+pub fn save_remote(cred: &RemoteCredential) -> Result<(), KeyError> {
+    let json = serde_json::to_vec(cred).map_err(|e| KeyError::Keychain(e.to_string()))?;
+    set_generic_password(SERVICE, REMOTE_ACCOUNT, &json).map_err(|e| KeyError::Keychain(e.to_string()))
+}
+
+/// Loads a saved remote signer pairing, if any.
+pub fn load_remote() -> Result<Option<RemoteCredential>, KeyError> {
+    match get_generic_password(SERVICE, REMOTE_ACCOUNT) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| KeyError::Keychain(e.to_string())),
+        Err(e) if e.code() == ERR_ITEM_NOT_FOUND => Ok(None),
         Err(e) => Err(KeyError::Keychain(e.to_string())),
     }
+}
+
+/// How the user signed in last time.
+pub enum Stored {
+    Local(Keys),
+    Remote(RemoteCredential),
+}
+
+/// Loads whichever sign-in is stored (a local key wins if both are).
+pub fn load_any() -> Result<Option<Stored>, KeyError> {
+    if let Some(keys) = load()? {
+        return Ok(Some(Stored::Local(keys)));
+    }
+    Ok(load_remote()?.map(Stored::Remote))
+}
+
+/// Removes the key and any remote signer pairing from the Keychain (log out).
+pub fn forget() -> Result<(), KeyError> {
+    for account in [ACCOUNT, REMOTE_ACCOUNT] {
+        match delete_generic_password(SERVICE, account) {
+            Ok(()) => {}
+            Err(e) if e.code() == ERR_ITEM_NOT_FOUND => {}
+            Err(e) => return Err(KeyError::Keychain(e.to_string())),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -3,10 +3,13 @@
 #
 # Signing, in order of preference:
 #   1. BORIS_SIGN_IDENTITY (e.g. "Developer ID Application: …") — distributable.
-#   2. A local "Boris Local Signing" certificate, if present — a stable
-#      identity, so the Keychain recognises every rebuild as the same app and
-#      stops asking for your password after one "Always Allow".
-#   3. Ad-hoc — each build looks like a new app to the Keychain.
+#   2. A valid "Apple Development" certificate (free, via Xcode → Settings →
+#      Accounts → Manage Certificates). It carries a Team ID, which is what the
+#      Keychain keys "Always Allow" on — so one approval survives rebuilds.
+#   3. A local "Boris Local Signing" certificate. Stable, but it has no Team
+#      ID, so the Keychain falls back to the binary's hash and re-prompts
+#      after every build.
+#   4. Ad-hoc — each build looks like a new app to the Keychain.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -54,9 +57,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+DEV_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development: / {print $2; exit}')
 LOCAL_ID=$(security find-identity -p codesigning 2>/dev/null | awk '/"Boris Local Signing"/ {print $2; exit}')
 if [ -n "${BORIS_SIGN_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp -s "$BORIS_SIGN_IDENTITY" "$APP"
+elif [ -n "$DEV_ID" ]; then
+  codesign --force -s "$DEV_ID" "$APP"
 elif [ -n "$LOCAL_ID" ]; then
   codesign --force -s "$LOCAL_ID" "$APP"
 else
