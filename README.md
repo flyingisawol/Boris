@@ -8,11 +8,14 @@ https://github.com/nostr-reader/boris
 
 ### Fastest way to get started?
 
-Download the binary from the [release](https://github.com/flyingisawol/Boris/releases/tag/v0.1.0) page.
+Download the binary from the [release](https://github.com/flyingisawol/Boris/releases/latest) page.
 
 ### Sign-in
 
-Your `nsec` is stored in the macOS login Keychain (service `com.withboris.native`). It never leaves the machine.
+Two ways to sign in:
+
+- **Paste your `nsec`** (or `ncryptsec`). It's stored in the macOS login Keychain (service `com.withboris.native`) and never leaves the machine.
+- **Use a remote signer** (NIP-46 / Nostr Connect). Scan the QR code with Amber, nsec.app or another signer, or paste a `bunker://` link. Boris never holds your key; only the pairing is kept in the Keychain, so later launches reconnect without pairing again.
 
 The extension has its own copy of the key, encrypted with a passphrase
 (NIP-49) and unlocked once per browser session (`chrome.storage.session`, memory only).
