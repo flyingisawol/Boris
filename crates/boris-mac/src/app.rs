@@ -326,6 +326,26 @@ struct PdfFindBar {
     nav: Retained<objc2_app_kit::NSSegmentedControl>,
 }
 
+/// Viewing someone else's profile is tinted this colour throughout (no
+/// highlight level uses green).
+fn viewing_color() -> Retained<NSColor> {
+    NSColor::systemGreenColor()
+}
+
+/// A tinted rounded backdrop filling `parent` (behind its other subviews).
+fn tint_backdrop(mtm: MainThreadMarker, parent: &NSView, alpha: f64, radius: f64, border: bool) {
+    let b = objc2_app_kit::NSBox::new(mtm);
+    b.setBoxType(objc2_app_kit::NSBoxType::Custom);
+    b.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+    b.setFillColor(&viewing_color().colorWithAlphaComponent(alpha));
+    b.setBorderWidth(if border { 1.0 } else { 0.0 });
+    b.setBorderColor(&viewing_color().colorWithAlphaComponent(0.55));
+    b.setCornerRadius(radius);
+    b.setFrame(parent.bounds());
+    b.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+    parent.addSubview_positioned_relativeTo(&b, objc2_app_kit::NSWindowOrderingMode::Below, None);
+}
+
 /// The reading list's column of save buttons.
 const SAVE_COLUMN: &str = "save";
 
@@ -407,6 +427,8 @@ struct State {
     viewing: Option<Viewing>,
     /// Bumped per profile opened; late answers for an earlier one are dropped.
     profile_gen: u64,
+    /// Your own display name (the window subtitle when not viewing someone).
+    my_name: Option<String>,
 }
 
 /// Viewing someone else: their public reading list in the sidebar (your
@@ -1408,6 +1430,8 @@ impl Controller {
         });
         self.set_save_column(false);
         self.update_reader_bar();
+        let me = self.ivars().state.borrow().my_name.clone().unwrap_or_default();
+        self.ui(|ui| ui.window.setSubtitle(&ns(&me)));
         self.set_status(&format!("{n} to read"));
         if was_person_feed {
             self.show_feed();
@@ -1514,8 +1538,12 @@ impl Controller {
             (v.name.clone(), state.items.len(), v.highlights.len(), v.list_synced, v.highlights_synced)
         };
         self.ui(|ui| {
-            ui.profile_label.setStringValue(&ns(&name));
+            let text = NSMutableAttributedString::new();
+            append(&text, "Viewing ", &NSFont::systemFontOfSize(13.0), &NSColor::secondaryLabelColor(), None);
+            append(&text, &name, &NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightBold }), &NSColor::labelColor(), None);
+            ui.profile_label.setAttributedStringValue(&text);
             ui.profile_label.setToolTip(Some(&ns(&format!("Viewing {name}'s public reading list"))));
+            ui.window.setSubtitle(&ns(&format!("Viewing {name}'s profile")));
         });
         let saved = match (items, list_synced) {
             (0, false) => "loading list\u{2026}".to_string(),
@@ -1906,13 +1934,20 @@ impl Controller {
 
         let (profile_bar, profile_label) = {
             let target: &AnyObject = self;
-            let bar = NSView::initWithFrame(NSView::alloc(mtm), rect(12.0, 680.0, 296.0, 28.0));
+            let bar = NSView::initWithFrame(NSView::alloc(mtm), rect(10.0, 678.0, 300.0, 32.0));
             bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin);
             bar.setHidden(true);
+            // A green card: you're looking at someone else's list.
+            tint_backdrop(mtm, &bar, 0.18, 8.0, true);
+            if let Some(eye) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("eye.fill"), Some(&ns("Viewing"))) {
+                let iv = objc2_app_kit::NSImageView::imageViewWithImage(&eye, mtm);
+                iv.setContentTintColor(Some(&viewing_color()));
+                iv.setFrame(rect(8.0, 8.0, 20.0, 16.0));
+                bar.addSubview(&iv);
+            }
             let label = NSTextField::labelWithString(&ns(""), mtm);
-            label.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightSemibold })));
             label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-            label.setFrame(rect(0.0, 5.0, 170.0, 18.0));
+            label.setFrame(rect(32.0, 7.0, 142.0, 18.0));
             label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             bar.addSubview(&label);
             let highlights = match NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("quote.bubble"), Some(&ns("Their highlights"))) {
@@ -1920,12 +1955,12 @@ impl Controller {
                 None => unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("Highlights"), Some(target), Some(sel!(showProfileHighlights:)), mtm) },
             };
             highlights.setToolTip(Some(&ns("Their highlights")));
-            highlights.setFrame(rect(176.0, 0.0, 34.0, 28.0));
+            highlights.setFrame(rect(178.0, 2.0, 34.0, 28.0));
             highlights.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             bar.addSubview(&highlights);
             let back = unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("My List"), Some(target), Some(sel!(backToMyList:)), mtm) };
             back.setToolTip(Some(&ns("Back to your reading list (\u{21E7}\u{2318}M)")));
-            back.setFrame(rect(214.0, 0.0, 82.0, 28.0));
+            back.setFrame(rect(214.0, 2.0, 82.0, 28.0));
             back.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             bar.addSubview(&back);
             sidebar.addSubview(&bar);
@@ -2154,6 +2189,7 @@ impl Controller {
             save.setFrame(rect(w - 192.0, 5.0, 180.0, 28.0));
             save.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             bar.addSubview(&save);
+            tint_backdrop(mtm, &bar, 0.12, 0.0, false);
             let line = objc2_app_kit::NSBox::initWithFrame(objc2_app_kit::NSBox::alloc(mtm), rect(0.0, 0.0, w, 1.0));
             line.setBoxType(objc2_app_kit::NSBoxType::Separator);
             line.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
@@ -2596,10 +2632,17 @@ impl Controller {
             }
             Msg::Profile(name) => {
                 let n = self.ivars().state.borrow().unread_count();
-                if n > 0 {
+                if n > 0 && self.ivars().state.borrow().viewing.is_none() {
                     self.set_status(&format!("{name} · {n} to read"));
                 }
-                self.ui(|ui| ui.window.setSubtitle(&ns(&name)));
+                let viewing = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.my_name = Some(name.clone());
+                    state.viewing.is_some()
+                };
+                if !viewing {
+                    self.ui(|ui| ui.window.setSubtitle(&ns(&name)));
+                }
             }
             // Your list keeps updating while you view someone: it's set aside.
             Msg::List(Ok(items)) if self.ivars().state.borrow().viewing.is_some() => {
