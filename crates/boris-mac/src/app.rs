@@ -99,8 +99,16 @@ enum Msg {
     DevToggleTheme,
     /// Development: select reader text (UTF-16 location, length).
     DevSelectText(usize, usize),
+    /// Someone's profile (see [`Viewing`]): their name, list, highlights.
+    ProfileName { gen: u64, name: String },
+    ProfileList { gen: u64, items: Vec<ReadingItem> },
+    ProfileHighlights { gen: u64, list: Vec<Highlight> },
+    /// A typed npub / NIP-05 resolved (or not) to a public key.
+    ProfileResolved(Result<boris_nostr::PublicKey, String>),
     /// Development: Edit → Find… then search for this text.
     DevFind(String),
+    /// Development: send this action (a selector name) up the responder chain.
+    DevAction(String),
     /// Development: click highlight `i` in the highlights column.
     DevFocusHighlight(usize),
     /// Development: press play on audio player `i`.
@@ -271,6 +279,10 @@ struct Ui {
     window: Retained<NSWindow>,
     table: Retained<NSTableView>,
     field: Retained<NSTextField>,
+    /// Replaces the save field while viewing someone: "Viewing <name>",
+    /// their highlights, back to your list.
+    profile_bar: Retained<NSView>,
+    profile_label: Retained<NSTextField>,
     status: Retained<NSTextField>,
     reader: Retained<NSTextView>,
     /// Shows a PDF's pages, in place of `reader`.
@@ -371,6 +383,23 @@ struct State {
     current: Option<Current>,
     gen: u64,
     scale: f64,
+    /// Someone else's profile, shown in place of your reading list.
+    viewing: Option<Viewing>,
+    /// Bumped per profile opened; late answers for an earlier one are dropped.
+    profile_gen: u64,
+}
+
+/// Viewing someone else: their public reading list in the sidebar (your
+/// own is set aside meanwhile) and their highlights in the feed.
+struct Viewing {
+    /// Their public key (hex).
+    pubkey: String,
+    name: String,
+    /// Your reading list, put back when you return to it.
+    mine: Vec<ReadingItem>,
+    highlights: Vec<Highlight>,
+    /// Their highlights have been fetched from relays.
+    highlights_synced: bool,
 }
 
 /// The Relays window's views.
@@ -530,9 +559,11 @@ define_class!(
             if let Some(item) = menu.itemWithTag(3) {
                 item.setTitle(&ns(if archived == Some(true) { "Move Back to Reading List" } else { "Archive" }));
             }
+            let viewing = self.ivars().state.borrow().viewing.is_some();
             for tag in 1..=4 {
                 if let Some(item) = menu.itemWithTag(tag) {
-                    item.setEnabled(archived.is_some());
+                    // Someone else's list is read-only.
+                    item.setEnabled(archived.is_some() && !(viewing && tag >= 3));
                 }
             }
         }
@@ -603,6 +634,10 @@ define_class!(
             };
             if let Some(i) = s.strip_prefix("boris-feed:").and_then(|n| n.parse::<usize>().ok()) {
                 self.open_feed_highlight(i);
+                return objc2::runtime::Bool::YES;
+            }
+            if let Some(pk) = s.strip_prefix("boris-person:").and_then(boris_nostr::parse_public_key) {
+                self.view_profile(pk);
                 return objc2::runtime::Bool::YES;
             }
             if !is_panel {
@@ -742,6 +777,7 @@ define_class!(
 
         #[unsafe(method(showExplore:))]
         fn action_show_explore(&self, _sender: Option<&AnyObject>) {
+            self.ivars().state.borrow_mut().explore.person = false;
             self.show_feed();
         }
 
@@ -853,6 +889,21 @@ define_class!(
         fn action_find(&self, sender: Option<&AnyObject>) {
             let tag = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()).map(|m| m.tag()).unwrap_or(1);
             self.find(tag, sender);
+        }
+
+        #[unsafe(method(viewProfile:))]
+        fn action_view_profile(&self, _sender: Option<&AnyObject>) {
+            self.prompt_view_profile();
+        }
+
+        #[unsafe(method(backToMyList:))]
+        fn action_back_to_my_list(&self, _sender: Option<&AnyObject>) {
+            self.exit_profile();
+        }
+
+        #[unsafe(method(showProfileHighlights:))]
+        fn action_show_profile_highlights(&self, _sender: Option<&AnyObject>) {
+            self.show_profile_highlights();
         }
 
         #[unsafe(method(pdfFind:))]
@@ -1188,12 +1239,128 @@ impl Controller {
 
         let mut state = self.ivars().state.borrow_mut();
         state.explore.show = show;
-        state.explore_ui = Some(ExploreUi { reader_scroll: reader_scroll.retain(), feed, text, levels, _trusted: trusted, info });
+        state.explore_ui = Some(ExploreUi { reader_scroll: reader_scroll.retain(), feed, text, levels, trusted, trusted_label, info });
         middle
     }
 
     fn explore_ui(&self) -> Option<ExploreUi> {
         self.ivars().state.borrow().explore_ui.clone()
+    }
+
+    // -----------------------------------------------------------------------
+    // Other people's profiles
+    // -----------------------------------------------------------------------
+
+    /// File → View Profile…: asks for an npub, nprofile or NIP-05 address.
+    fn prompt_view_profile(&self) {
+        let Some(input) = prompt_profile(mtm()) else { return };
+        let input = input.trim().trim_start_matches("nostr:").to_string();
+        if input.is_empty() {
+            return;
+        }
+        if let Some(pk) = boris_nostr::parse_public_key(&input) {
+            self.view_profile(pk);
+            return;
+        }
+        if input.contains('@') || input.contains('.') {
+            self.set_status(&format!("Looking up {input}\u{2026}"));
+            let http = self.ivars().state.borrow().reader.http().clone();
+            spawn(async move { post(Msg::ProfileResolved(resolve_nip05(&http, &input).await)) });
+            return;
+        }
+        alert(mtm(), "That isn't a profile", "Paste an npub (npub1…), an nprofile, or a NIP-05 address like name@example.com.");
+    }
+
+    /// Shows someone's public reading list (in the sidebar, in place of
+    /// yours) and their highlights. Your own key: back to your list.
+    fn view_profile(&self, pk: boris_nostr::PublicKey) {
+        let Some(session) = self.ivars().state.borrow().session.clone() else { return };
+        if pk == session.public_key() {
+            self.exit_profile();
+            return;
+        }
+        let hex = pk.to_hex();
+        if self.ivars().state.borrow().viewing.as_ref().is_some_and(|v| v.pubkey == hex) {
+            self.show_profile_highlights();
+            return;
+        }
+        let short = short_npub(&pk);
+        let gen = {
+            let mut state = self.ivars().state.borrow_mut();
+            state.profile_gen += 1;
+            let mine = match state.viewing.take() {
+                Some(v) => v.mine,
+                None => std::mem::take(&mut state.items),
+            };
+            let name = state.explore.names.get(&hex).cloned().unwrap_or(short);
+            state.viewing = Some(Viewing { pubkey: hex, name, mine, highlights: Vec::new(), highlights_synced: false });
+            state.items = Vec::new();
+            // Their whole list, not your filter's slice of it.
+            state.filter = None;
+            state.show_archive = false;
+            state.rebuild_view();
+            state.profile_gen
+        };
+        self.ui(|ui| {
+            ui.filter_control.setSelectedSegment(filter_segment(None));
+            ui.table.reloadData();
+            ui.field.setHidden(true);
+            ui.profile_bar.setHidden(false);
+            if ui.sidebar_item.isCollapsed() {
+                ui.sidebar_item.setCollapsed(false);
+            }
+        });
+        self.update_profile_bar();
+        self.show_profile_highlights();
+        spawn(load_profile(session.view_of(pk), gen));
+    }
+
+    /// Back to your own reading list.
+    fn exit_profile(&self) {
+        let (n, was_person_feed) = {
+            let mut state = self.ivars().state.borrow_mut();
+            let Some(v) = state.viewing.take() else { return };
+            state.profile_gen += 1;
+            state.items = v.mine;
+            state.rebuild_view();
+            let person = std::mem::replace(&mut state.explore.person, false);
+            (state.unread_count(), person && state.explore.visible)
+        };
+        self.ui(|ui| {
+            ui.table.reloadData();
+            ui.profile_bar.setHidden(true);
+            ui.field.setHidden(false);
+        });
+        self.set_status(&format!("{n} to read"));
+        if was_person_feed {
+            self.show_feed();
+        }
+    }
+
+    /// Their highlights, in the feed's place (`load_profile` fetches them).
+    fn show_profile_highlights(&self) {
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            if state.viewing.is_none() {
+                return;
+            }
+            state.explore.person = true;
+        }
+        self.show_feed();
+    }
+
+    /// "Viewing <name>" and a count, in the sidebar's profile bar and status line.
+    fn update_profile_bar(&self) {
+        let (name, items, highlights) = {
+            let state = self.ivars().state.borrow();
+            let Some(v) = state.viewing.as_ref() else { return };
+            (v.name.clone(), state.items.len(), v.highlights.len())
+        };
+        self.ui(|ui| {
+            ui.profile_label.setStringValue(&ns(&name));
+            ui.profile_label.setToolTip(Some(&ns(&format!("Viewing {name}'s public reading list"))));
+        });
+        self.set_status(&format!("{name}: {items} saved \u{00B7} {highlights} highlights"));
     }
 
     /// Shows the feed in the middle column (the reader steps aside).
@@ -1220,6 +1387,18 @@ impl Controller {
         self.show_feed_panel();
         self.center_column();
         self.render_feed();
+        let person = self.ivars().state.borrow().explore.person;
+        if let Some(e) = self.explore_ui() {
+            // The level and trust toggles are about the general feed.
+            for c in &e.levels {
+                c.chip.setHidden(person);
+            }
+            e.trusted.setHidden(person);
+            e.trusted_label.setHidden(person);
+        }
+        if person {
+            return;
+        }
         let (empty, syncing) = {
             let e = &self.ivars().state.borrow().explore;
             (e.highlights.is_empty(), e.syncing)
@@ -1310,9 +1489,15 @@ impl Controller {
         let Some(e) = self.explore_ui() else { return };
         let me = self.ivars().state.borrow().session.as_ref().map(|s| s.public_key().to_hex());
         let text = NSMutableAttributedString::new();
-        let (shown, _total, hidden_untrusted, summary) = {
+        let (shown, total, hidden_untrusted, summary) = {
             let state = self.ivars().state.borrow();
             let x = &state.explore;
+            // Viewing someone: their highlights, unfiltered.
+            let person = state.viewing.as_ref().filter(|_| x.person);
+            let source: &[Highlight] = match person {
+                Some(v) => &v.highlights,
+                None => &x.highlights,
+            };
             let checking = x.trust.source == boris_nostr::TrustSource::Unknown;
             let mut shown = 0;
             let mut hidden_untrusted = 0;
@@ -1324,12 +1509,12 @@ impl Controller {
             under.setFirstLineHeadIndent(16.0);
             under.setHeadIndent(16.0);
             under.setParagraphSpacing(3.0);
-            for (idx, h) in x.highlights.iter().enumerate() {
+            for (idx, h) in source.iter().enumerate() {
                 let level = level_of(&h.pubkey, me.as_deref(), &x.circle);
-                if !x.show.shows(level) {
+                if person.is_none() && !x.show.shows(level) {
                     continue;
                 }
-                if level == render::Level::Everyone && x.show.trusted && (checking || !x.trust.pubkeys.contains(&h.pubkey)) {
+                if person.is_none() && level == render::Level::Everyone && x.show.trusted && (checking || !x.trust.pubkeys.contains(&h.pubkey)) {
                     hidden_untrusted += 1;
                     continue;
                 }
@@ -1346,16 +1531,21 @@ impl Controller {
                 if let Some(c) = h.comment.as_deref().filter(|c| !c.trim().is_empty()) {
                     append(&text, &format!("{}\n", c.trim()), &NSFont::systemFontOfSize(13.0), &NSColor::secondaryLabelColor(), None);
                 }
-                let who = match level {
-                    render::Level::Mine => "You".to_string(),
+                let who = match (level, person) {
+                    (render::Level::Mine, _) => "You".to_string(),
+                    (_, Some(v)) => v.name.clone(),
                     _ => x.names.get(&h.pubkey).cloned().unwrap_or_else(|| format!("{}\u{2026}", &h.pubkey[..8.min(h.pubkey.len())])),
                 };
-                let mut meta = vec![who, age(h.created_at)];
+                let mut meta = vec![age(h.created_at)];
                 let source = source_label(&h.source);
                 if !source.is_empty() {
                     meta.push(source);
                 }
-                append(&text, &format!("{}\n\n", meta.join(" \u{00B7} ")), &NSFont::systemFontOfSize(11.0), &NSColor::tertiaryLabelColor(), Some(&link));
+                // The name opens their profile; the rest of the line, the highlight.
+                let small = NSFont::systemFontOfSize(11.0);
+                let person_link = (level != render::Level::Mine && person.is_none()).then(|| format!("boris-person:{}", h.pubkey));
+                append(&text, &who, &small, &NSColor::secondaryLabelColor(), person_link.as_deref().or(Some(&link)));
+                append(&text, &format!(" \u{00B7} {}\n\n", meta.join(" \u{00B7} ")), &small, &NSColor::tertiaryLabelColor(), Some(&link));
                 unsafe {
                     text.addAttribute_value_range(objc2_app_kit::NSParagraphStyleAttributeName, &para, NSRange::new(start, quote_end - start));
                     text.addAttribute_value_range(objc2_app_kit::NSParagraphStyleAttributeName, &under, NSRange::new(quote_end, text.length() - quote_end));
@@ -1367,12 +1557,16 @@ impl Controller {
                 boris_nostr::TrustSource::WotRelays(n) => format!("trusted via {n} WoT relay{}", if n == 1 { "" } else { "s" }),
                 boris_nostr::TrustSource::FollowsOfFollows => "trusted via follows of follows (WoT relays down)".into(),
             };
-            (shown, x.highlights.len(), hidden_untrusted, summary)
+            let summary = if let Some(v) = person { format!("{}'s highlights", v.name) } else { summary };
+            (shown, source.len(), hidden_untrusted, summary)
         };
         if shown == 0 {
             let syncing = self.ivars().state.borrow().explore.syncing;
-            let msg = if syncing {
+            let person = self.ivars().state.borrow().viewing.as_ref().filter(|_| self.ivars().state.borrow().explore.person).map(|v| v.highlights_synced);
+            let msg = if person == Some(false) || (person.is_none() && syncing) {
                 "Loading highlights\u{2026}"
+            } else if person.is_some() {
+                "No highlights from them yet."
             } else if hidden_untrusted > 0 {
                 "No trusted highlights to show yet."
             } else {
@@ -1380,7 +1574,12 @@ impl Controller {
             };
             append(&text, msg, &NSFont::systemFontOfSize(13.0), &NSColor::secondaryLabelColor(), None);
         }
-        let mut info = format!("{shown} highlight{}", if shown == 1 { "" } else { "s" });
+        let person_mode = self.ivars().state.borrow().explore.person && self.ivars().state.borrow().viewing.is_some();
+        let mut info = if person_mode && total > shown {
+            format!("{shown} of {total} highlights")
+        } else {
+            format!("{shown} highlight{}", if shown == 1 { "" } else { "s" })
+        };
         if hidden_untrusted > 0 {
             info.push_str(&format!(" \u{00B7} {hidden_untrusted} untrusted hidden"));
         }
@@ -1404,6 +1603,28 @@ impl Controller {
     fn show_feed_panel(&self) {
         let text = NSMutableAttributedString::new();
         let heading = NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightSemibold });
+        let person = {
+            let state = self.ivars().state.borrow();
+            state.viewing.as_ref().filter(|_| state.explore.person).map(|v| (v.name.clone(), v.pubkey.clone(), state.items.len(), v.highlights.len()))
+        };
+        if let Some((name, hex, items, highlights)) = person {
+            append(&text, &format!("{name}\n"), &heading, &NSColor::labelColor(), None);
+            let npub = boris_nostr::parse_public_key(&hex).map(|pk| short_npub(&pk)).unwrap_or_default();
+            append(&text, &format!("{npub}\n\n"), &NSFont::monospacedSystemFontOfSize_weight(11.0, unsafe { objc2_app_kit::NSFontWeightRegular }), &NSColor::tertiaryLabelColor(), None);
+            append(
+                &text,
+                &format!("{items} saved \u{00B7} {highlights} highlights\n\nTheir public reading list is in the sidebar; click an item to read it. Click a highlight to read it in place.\n\nPrivate bookmarks stay private. Their list is read-only here.\n"),
+                &NSFont::systemFontOfSize(12.0),
+                &NSColor::secondaryLabelColor(),
+                None,
+            );
+            self.ui(|ui| {
+                if let Some(storage) = unsafe { ui.panel.textStorage() } {
+                    storage.setAttributedString(&text);
+                }
+            });
+            return;
+        }
         append(&text, "Explore\n\n", &heading, &NSColor::secondaryLabelColor(), None);
         for (level, label) in [(render::Level::Mine, "Yours"), (render::Level::Following, "People you follow"), (render::Level::Everyone, "Everyone else")] {
             append(&text, "\u{258D} ", &NSFont::systemFontOfSize(14.0), &level.color(), None);
@@ -1432,7 +1653,14 @@ impl Controller {
     /// The source is looked for on the highlight's relay hint; a note with no
     /// hint is looked for on its author's relays too.
     fn open_feed_highlight(&self, idx: usize) {
-        let Some(h) = self.ivars().state.borrow().explore.highlights.get(idx).cloned() else { return };
+        let h = {
+            let state = self.ivars().state.borrow();
+            match (&state.viewing, state.explore.person) {
+                (Some(v), true) => v.highlights.get(idx).cloned(),
+                _ => state.explore.highlights.get(idx).cloned(),
+            }
+        };
+        let Some(h) = h else { return };
         let needs_author_hint = h.source_hint.is_none() && matches!(h.source, boris_core::events::HighlightSource::Event(_));
         let session = self.ivars().state.borrow().session.clone();
         if let (true, Some(author), Some(session)) = (needs_author_hint, h.authors.first().cloned(), session) {
@@ -1508,6 +1736,34 @@ impl Controller {
             field.setAction(Some(sel!(saveLink:)));
         }
         sidebar.addSubview(&field);
+
+        let (profile_bar, profile_label) = {
+            let target: &AnyObject = self;
+            let bar = NSView::initWithFrame(NSView::alloc(mtm), rect(12.0, 680.0, 296.0, 28.0));
+            bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin);
+            bar.setHidden(true);
+            let label = NSTextField::labelWithString(&ns(""), mtm);
+            label.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightSemibold })));
+            label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            label.setFrame(rect(0.0, 5.0, 170.0, 18.0));
+            label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+            bar.addSubview(&label);
+            let highlights = match NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("quote.bubble"), Some(&ns("Their highlights"))) {
+                Some(image) => unsafe { objc2_app_kit::NSButton::buttonWithImage_target_action(&image, Some(target), Some(sel!(showProfileHighlights:)), mtm) },
+                None => unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("Highlights"), Some(target), Some(sel!(showProfileHighlights:)), mtm) },
+            };
+            highlights.setToolTip(Some(&ns("Their highlights")));
+            highlights.setFrame(rect(176.0, 0.0, 34.0, 28.0));
+            highlights.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+            bar.addSubview(&highlights);
+            let back = unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("My List"), Some(target), Some(sel!(backToMyList:)), mtm) };
+            back.setToolTip(Some(&ns("Back to your reading list (\u{21E7}\u{2318}M)")));
+            back.setFrame(rect(214.0, 0.0, 82.0, 28.0));
+            back.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+            bar.addSubview(&back);
+            sidebar.addSubview(&bar);
+            (bar, label)
+        };
 
         // Type filter: All · Links · Articles · Notes · Videos.
         let filter_control = {
@@ -1850,7 +2106,7 @@ impl Controller {
         window.makeKeyAndOrderFront(None);
         app.activate();
 
-        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, status, reader, pdf_view, pdf_find, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
+        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, profile_bar, profile_label, status, reader, pdf_view, pdf_find, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
         // The toolbar asks its delegate for items now, so attach it once
         // the views (including the theme item) are in place.
         window.setToolbar(Some(&toolbar));
@@ -1903,6 +2159,24 @@ impl Controller {
         self.schedule_dev_play();
         self.schedule_dev_jump();
         self.schedule_dev_find();
+        // Development: BORIS_DEV_ACTION=secs,selector: sends a menu action.
+        if let Some((secs, action)) = std::env::var("BORIS_DEV_ACTION").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.to_string(), b.to_string()))) {
+            if let Ok(secs) = secs.parse::<f64>() {
+                spawn(async move {
+                    tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                    post(Msg::DevAction(action));
+                });
+            }
+        }
+        // Development: BORIS_DEV_VIEW_PROFILE=secs,npub opens a profile.
+        if let Some((secs, who)) = std::env::var("BORIS_DEV_VIEW_PROFILE").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.to_string(), b.to_string()))) {
+            if let (Ok(secs), Some(pk)) = (secs.parse::<f64>(), boris_nostr::parse_public_key(&who)) {
+                spawn(async move {
+                    tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                    post(Msg::ProfileResolved(Ok(pk)));
+                });
+            }
+        }
         if let Some(pk) = std::env::var("BORIS_READONLY_NPUB").ok().and_then(|n| boris_nostr::parse_public_key(&n)) {
             self.set_status("Connecting (read-only)…");
             // BORIS_DEV_SIGNIN_DELAY simulates the time a new user spends signing in.
@@ -2103,6 +2377,14 @@ impl Controller {
                 }
                 self.ui(|ui| ui.window.setSubtitle(&ns(&name)));
             }
+            // Your list keeps updating while you view someone: it's set aside.
+            Msg::List(Ok(items)) if self.ivars().state.borrow().viewing.is_some() => {
+                if !items.is_empty() {
+                    if let Some(v) = self.ivars().state.borrow_mut().viewing.as_mut() {
+                        v.mine = items;
+                    }
+                }
+            }
             Msg::List(Ok(items)) if items.is_empty() && !self.ivars().state.borrow().items.is_empty() => {
                 self.set_status("Relays returned nothing — showing your saved list");
             }
@@ -2222,6 +2504,8 @@ impl Controller {
             }
             Msg::Image { gen, index, bytes } => self.on_image(gen, index, bytes),
             Msg::Saved(Ok(item)) => {
+                // Saved while viewing someone: back to your list, where it went.
+                self.exit_profile();
                 let key = item.key();
                 {
                     let mut state = self.ivars().state.borrow_mut();
@@ -2256,7 +2540,66 @@ impl Controller {
                 Err(e) => alert(mtm(), "Couldn't undo", &e),
             },
             Msg::Snapshot(path) => self.snapshot(&path),
+            // Background progress is about your list: quiet while viewing someone.
+            Msg::Status(_) if self.ivars().state.borrow().viewing.is_some() => {}
             Msg::Status(text) => self.set_status(&text),
+            Msg::ProfileName { gen, name } => {
+                if self.ivars().state.borrow().profile_gen != gen {
+                    return;
+                }
+                if let Some(v) = self.ivars().state.borrow_mut().viewing.as_mut() {
+                    v.name = name.clone();
+                }
+                self.update_profile_bar();
+                if self.ivars().state.borrow().explore.person {
+                    self.render_feed();
+                    self.show_feed_panel();
+                }
+            }
+            Msg::ProfileList { gen, items } => {
+                if self.ivars().state.borrow().profile_gen != gen {
+                    return;
+                }
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    // Titles found earlier for the same items are kept.
+                    let known: std::collections::HashMap<String, ReadingItem> =
+                        state.items.iter().filter(|i| i.title.is_some()).map(|i| (i.key(), i.clone())).collect();
+                    let mut items = items;
+                    for item in items.iter_mut().filter(|i| i.title.is_none()) {
+                        if let Some(k) = known.get(&item.key()) {
+                            item.title = k.title.clone();
+                            item.description = k.description.clone();
+                        }
+                    }
+                    state.items = items;
+                    state.rebuild_view();
+                }
+                self.ui(|ui| ui.table.reloadData());
+                self.update_profile_bar();
+                if self.ivars().state.borrow().explore.person {
+                    self.show_feed_panel();
+                }
+            }
+            Msg::ProfileHighlights { gen, list } => {
+                if self.ivars().state.borrow().profile_gen != gen {
+                    return;
+                }
+                if let Some(v) = self.ivars().state.borrow_mut().viewing.as_mut() {
+                    v.highlights_synced |= !list.is_empty();
+                    v.highlights = list;
+                }
+                if self.ivars().state.borrow().explore.person {
+                    self.render_feed();
+                    self.show_feed_panel();
+                }
+                self.update_profile_bar();
+            }
+            Msg::ProfileResolved(Ok(pk)) => self.view_profile(pk),
+            Msg::ProfileResolved(Err(e)) => {
+                self.set_status("Profile not found");
+                alert(mtm(), "Couldn't find that profile", &e);
+            }
             Msg::Fade { gen, token, strength } => self.on_fade(gen, token, strength),
             Msg::Refresh => self.refresh(),
             Msg::RelayRows(rows) => {
@@ -2279,6 +2622,11 @@ impl Controller {
             Msg::DevFocusHighlight(i) => self.reveal_highlight(i),
             Msg::DevPlayAudio(i) => self.toggle_audio(i),
             Msg::DevJump(id) => self.jump_to_anchor(&id),
+            Msg::DevAction(name) => {
+                let sel = Sel::register(&std::ffi::CString::new(name).unwrap_or_default());
+                let app = NSApplication::sharedApplication(mtm());
+                unsafe { app.sendAction_to_from(sel, None, None) };
+            }
             Msg::DevFind(text) => {
                 // The menu's own path: first responder, up the chain.
                 let app = NSApplication::sharedApplication(mtm());
@@ -2311,7 +2659,9 @@ impl Controller {
                     let mut state = self.ivars().state.borrow_mut();
                     let by_key: std::collections::HashMap<String, &ReadingItem> =
                         resolved.iter().filter(|i| i.title.is_some()).map(|i| (i.key(), i)).collect();
-                    for item in state.items.iter_mut() {
+                    let state = &mut *state;
+                    let mine = state.viewing.as_mut().map(|v| &mut v.mine);
+                    for item in state.items.iter_mut().chain(mine.into_iter().flatten()) {
                         if let Some(r) = by_key.get(&item.key()) {
                             if item.title.is_none() {
                                 item.title = r.title.clone();
@@ -3843,16 +4193,20 @@ impl Controller {
             append(&text, "\u{258D} ", &NSFont::systemFontOfSize(14.0), &level, None);
             let quote_color = if focused.as_deref() == Some(h.event_id.as_str()) { NSColor::labelColor() } else { NSColor::secondaryLabelColor() };
             append(&text, &quote, &render::body_font(14.0), &quote_color, link.as_deref());
-            let who = if mine {
-                "You"
-            } else if self.ivars().state.borrow().explore.circle.contains(&h.pubkey) {
-                "Following"
-            } else {
-                "Not followed"
-            };
             let date = chrono::DateTime::from_timestamp(h.created_at, 0).map(|d| d.format("%b %-d, %Y").to_string()).unwrap_or_default();
             let note = if link.is_none() { " · not found in this version" } else { "" };
-            let mut meta = format!("{who} · {date}{note}\n");
+            if mine {
+                append(&text, "You", &NSFont::systemFontOfSize(11.0), &NSColor::tertiaryLabelColor(), None);
+            } else {
+                // Their name (or npub) opens their profile.
+                let name = self.ivars().state.borrow().explore.names.get(&h.pubkey).cloned();
+                let name = name.unwrap_or_else(|| boris_nostr::parse_public_key(&h.pubkey).map(|pk| short_npub(&pk)).unwrap_or_default());
+                append(&text, &name, &NSFont::systemFontOfSize(11.0), &NSColor::secondaryLabelColor(), Some(&format!("boris-person:{}", h.pubkey)));
+                if self.ivars().state.borrow().explore.circle.contains(&h.pubkey) {
+                    append(&text, " (following)", &NSFont::systemFontOfSize(11.0), &NSColor::tertiaryLabelColor(), None);
+                }
+            }
+            let mut meta = format!(" · {date}{note}\n");
             if let Some(c) = &h.comment {
                 meta.push_str(&format!("{c}\n"));
             }
@@ -3959,8 +4313,26 @@ impl Controller {
         });
     }
 
+    /// True (and says so) while viewing someone else's list.
+    fn read_only_list(&self) -> bool {
+        let name = self.ivars().state.borrow().viewing.as_ref().map(|v| v.name.clone());
+        if let Some(name) = name {
+            self.set_status(&format!("This is {name}'s list \u{2014} it's read-only"));
+            return true;
+        }
+        false
+    }
+
     fn refresh(&self) {
         let Some(session) = self.ivars().state.borrow().session.clone() else { return };
+        // Viewing someone: refresh theirs.
+        let viewing = self.ivars().state.borrow().viewing.as_ref().and_then(|v| boris_nostr::parse_public_key(&v.pubkey));
+        if let Some(pk) = viewing {
+            let gen = self.ivars().state.borrow().profile_gen;
+            self.set_status("Refreshing\u{2026}");
+            spawn(load_profile(session.view_of(pk), gen));
+            return;
+        }
         self.set_status("Refreshing…");
         let Some(feed) = self.ivars().state.borrow().feed.clone() else { return };
         spawn(async move {
@@ -4011,6 +4383,9 @@ impl Controller {
 
     /// Deletes immediately (no dialog); ⌘Z puts it back.
     fn delete_item(&self, item: ReadingItem) {
+        if self.read_only_list() {
+            return;
+        }
         let Some(session) = self.ivars().state.borrow().session.clone() else { return };
         if !session.can_sign() {
             alert(mtm(), "Sign in to delete", "This session is read-only.");
@@ -4066,6 +4441,9 @@ impl Controller {
 
     /// Archive ↔ reading list (⌃⌘A, or the row menu); ⌘Z flips it back.
     fn toggle_archive(&self, item: ReadingItem) {
+        if self.read_only_list() {
+            return;
+        }
         let Some(session) = self.ivars().state.borrow().session.clone() else { return };
         if !session.can_sign() {
             alert(mtm(), "Sign in to archive", "This session is read-only.");
@@ -4118,6 +4496,9 @@ impl Controller {
     }
 
     fn undo_last_change(&self) {
+        if self.read_only_list() {
+            return;
+        }
         let (action, session) = {
             let mut state = self.ivars().state.borrow_mut();
             (state.undo.pop(), state.session.clone())
@@ -4225,6 +4606,8 @@ struct Explore {
     synced_once: bool,
     last_sync: i64,
     show: FeedShow,
+    /// The feed shows the viewed person's highlights (see [`Viewing`]).
+    person: bool,
 }
 
 /// Which levels the feed shows, and whether "Everyone" is limited to trusted authors.
@@ -4278,7 +4661,8 @@ struct ExploreUi {
     feed: Retained<NSView>,
     text: Retained<NSTextView>,
     levels: Vec<LevelChip>,
-    _trusted: Retained<objc2_app_kit::NSSwitch>,
+    trusted: Retained<objc2_app_kit::NSSwitch>,
+    trusted_label: Retained<NSTextField>,
     info: Retained<NSTextField>,
 }
 
@@ -4697,6 +5081,84 @@ fn open_item_in_browser(item: &ReadingItem) {
     }
 }
 
+/// Asks for someone's npub, nprofile or NIP-05 address. `None` = cancelled.
+fn prompt_profile(mtm: MainThreadMarker) -> Option<String> {
+    let a = NSAlert::new(mtm);
+    a.setMessageText(&ns("View a profile"));
+    a.setInformativeText(&ns("See someone's public reading list and highlights. Paste their npub, nprofile, or NIP-05 address (name@example.com)."));
+    a.addButtonWithTitle(&ns("View"));
+    a.addButtonWithTitle(&ns("Cancel"));
+    let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(0.0, 0.0, 360.0, 24.0));
+    field.setPlaceholderString(Some(&ns("npub1… or name@example.com")));
+    a.setAccessoryView(Some(&field));
+    a.window().setInitialFirstResponder(Some(&field));
+    (a.runModal() == NSAlertFirstButtonReturn).then(|| field.stringValue().to_string())
+}
+
+/// "npub1abcd…wxyz".
+fn short_npub(pk: &boris_nostr::PublicKey) -> String {
+    let n = boris_nostr::npub_of(pk);
+    if n.len() < 20 {
+        return n;
+    }
+    format!("{}\u{2026}{}", &n[..10], &n[n.len() - 4..])
+}
+
+/// A NIP-05 address (`name@domain`, or `domain` for `_@domain`) to its key.
+async fn resolve_nip05(http: &reqwest::Client, address: &str) -> Result<boris_nostr::PublicKey, String> {
+    let (name, domain) = address.split_once('@').unwrap_or(("_", address));
+    let (name, domain) = (name.trim().to_lowercase(), domain.trim().to_lowercase());
+    if domain.is_empty() || domain.contains('/') {
+        return Err(format!("\u{201C}{address}\u{201D} isn't a NIP-05 address."));
+    }
+    let url = format!("https://{domain}/.well-known/nostr.json?name={name}");
+    let res = tokio::time::timeout(Duration::from_secs(10), http.get(&url).send())
+        .await
+        .map_err(|_| format!("{domain} didn't answer."))?
+        .map_err(|_| format!("Couldn't reach {domain}."))?;
+    let body = res.bytes().await.map_err(|_| format!("Couldn't read {domain}'s NIP-05 directory."))?;
+    let json: serde_json::Value = serde_json::from_slice(&body).map_err(|_| format!("{domain} has no NIP-05 directory."))?;
+    let hex = json.get("names").and_then(|n| n.get(&name)).and_then(|v| v.as_str()).ok_or_else(|| format!("{domain} doesn't list \u{201C}{name}\u{201D}."))?;
+    boris_nostr::parse_public_key(hex).ok_or_else(|| format!("{domain} gave an invalid key for {name}."))
+}
+
+/// Someone's profile: name, then stored list and highlights, then relays,
+/// then titles for the list.
+async fn load_profile(them: Session, gen: u64) {
+    let name_task = {
+        let them = them.clone();
+        async move {
+            if let Some(name) = them.profile(them.public_key()).await.name {
+                post(Msg::ProfileName { gen, name });
+            }
+        }
+    };
+    let list_task = {
+        let them = them.clone();
+        async move {
+            let local = them.reading_list_local().await;
+            if !local.is_empty() {
+                post(Msg::ProfileList { gen, items: local });
+            }
+            let mut list = them.sync_profile_list().await;
+            post(Msg::ProfileList { gen, items: list.clone() });
+            them.prefetch(&mut list).await;
+            post(Msg::ProfileList { gen, items: list });
+        }
+    };
+    let highlights_task = {
+        let them = them.clone();
+        async move {
+            let local = them.highlights_by_author(false).await;
+            if !local.is_empty() {
+                post(Msg::ProfileHighlights { gen, list: local });
+            }
+            post(Msg::ProfileHighlights { gen, list: them.highlights_by_author(true).await });
+        }
+    };
+    tokio::join!(name_task, list_task, highlights_task);
+}
+
 /// Asks for a highlight comment. `None` = cancelled.
 fn prompt_comment(mtm: MainThreadMarker, quote: &str) -> Option<String> {
     let a = NSAlert::new(mtm);
@@ -4734,6 +5196,9 @@ fn build_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     add_item(mtm, &file, "Refresh Reading List", Some(sel!(refresh:)), "r", cmd);
     add_item(mtm, &file, "Relays\u{2026}", Some(sel!(relayStatus:)), "", cmd);
     add_item(mtm, &file, "Open Original", Some(sel!(openOriginal:)), "o", shift_cmd);
+    file.addItem(&NSMenuItem::separatorItem(mtm));
+    add_item(mtm, &file, "View Profile\u{2026}", Some(sel!(viewProfile:)), "p", shift_cmd);
+    add_item(mtm, &file, "Back to My List", Some(sel!(backToMyList:)), "m", shift_cmd);
     file.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &file, "Archive", Some(sel!(archiveSelected:)), "a", NSEventModifierFlags::Command | NSEventModifierFlags::Control);
     add_item(mtm, &file, "Delete", Some(sel!(deleteBookmark:)), "\u{8}", cmd);

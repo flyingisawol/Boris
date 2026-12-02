@@ -651,6 +651,55 @@ impl Session {
     // Reading list
     // -----------------------------------------------------------------------
 
+    // -----------------------------------------------------------------------
+    // Other people
+    // -----------------------------------------------------------------------
+
+    /// A read-only view of someone else: the same connection and store, their
+    /// public key, no signer. Their reading list and highlights then come
+    /// from the usual methods; private bookmarks stay unread (there's nothing
+    /// to decrypt them with), and their relays never join your settings.
+    pub fn view_of(&self, pubkey: PublicKey) -> Session {
+        Session {
+            client: self.client.clone(),
+            ndb: self.ndb.clone(),
+            // Already "done": viewing someone never merges their relays into yours.
+            user_relays: Arc::new(tokio::sync::OnceCell::new_with(Some(false))),
+            pubkey,
+            signer: None,
+            decrypted: Default::default(),
+        }
+    }
+
+    /// Refreshes this person's public reading list from your relays and their
+    /// own write relays (asked temporarily), then answers from the store.
+    pub async fn sync_profile_list(&self) -> Vec<ReadingItem> {
+        let relays = self.author_write_relays(self.pubkey).await;
+        let _ = self.fetch_from(reading_list_filter(self.pubkey), &relays).await;
+        let mut list = self.reading_list_local().await;
+        // Notes they saved are likely on their relays (not necessarily yours):
+        // that's where titles and contents are looked for when there's no hint.
+        if let Some(theirs) = relays.first() {
+            for item in list.iter_mut().filter(|i| i.relay_hint.is_none() && !matches!(i.target, ItemTarget::Web { .. })) {
+                item.relay_hint = Some(theirs.clone());
+            }
+        }
+        list
+    }
+
+    /// Highlights this person made, newest first: stored ones, or (with
+    /// `network`) after asking your relays and their write relays.
+    pub async fn highlights_by_author(&self, network: bool) -> Vec<Highlight> {
+        let filter = Filter::new().author(self.pubkey).kind(Kind::from(kind::HIGHLIGHT)).limit(FEED_LIMIT);
+        if network {
+            let relays = self.author_write_relays(self.pubkey).await;
+            let _ = self.fetch_from(filter.clone(), &relays).await;
+        }
+        let mut out: Vec<Highlight> = self.local(filter).await.iter().filter_map(Highlight::from_event).collect();
+        out.sort_by_key(|h| std::cmp::Reverse(h.created_at));
+        out
+    }
+
     /// The reading list from the local store (instant), with titles already
     /// known locally filled in.
     pub async fn reading_list_local(&self) -> Vec<ReadingItem> {
@@ -1596,7 +1645,13 @@ pub fn nevent(id: &str) -> Option<String> {
 
 /// Parses an npub or hex public key.
 pub fn parse_public_key(s: &str) -> Option<PublicKey> {
-    PublicKey::parse(s.trim()).ok()
+    let s = s.trim().trim_start_matches("nostr:");
+    PublicKey::parse(s).ok().or_else(|| Nip19Profile::from_bech32(s).ok().map(|p| p.public_key))
+}
+
+/// A public key as an npub.
+pub fn npub_of(pk: &PublicKey) -> String {
+    pk.to_bech32().unwrap_or_else(|_| pk.to_hex())
 }
 
 #[cfg(test)]
@@ -1692,6 +1747,48 @@ mod tests {
         // The reading list reflects it all.
         let reading = s.reading_list_local().await;
         assert_eq!(reading.len(), 3, "{reading:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parses_npub_nprofile_hex_and_nostr_links() {
+        let pk = Keys::generate().public_key();
+        let npub = npub_of(&pk);
+        let nprofile = Nip19Profile::new(pk, [RelayUrl::parse("wss://relay.damus.io").unwrap()]).to_bech32().unwrap();
+        for s in [npub.clone(), format!("nostr:{npub}"), nprofile, pk.to_hex(), format!("  {npub} ")] {
+            assert_eq!(parse_public_key(&s), Some(pk), "{s}");
+        }
+        assert_eq!(parse_public_key("name@example.com"), None);
+    }
+
+    /// Viewing someone: their public bookmarks and highlights, never their
+    /// private items, and no signing.
+    #[tokio::test]
+    async fn view_of_someone_is_public_and_read_only() {
+        let (s, _relay, dir) = setup().await;
+        let private = s.encrypt_private_tags(&[vec!["e".into(), "bb".repeat(32)]], false).await.unwrap();
+        s.publish(EventTemplate {
+            kind: kind::BOOKMARK_LIST,
+            created_at: now() - 10,
+            tags: vec![vec!["e".into(), "aa".repeat(32)], vec!["r".into(), "https://x.com/1".into()]],
+            content: private,
+        })
+        .await
+        .unwrap();
+        let template = boris_core::events::highlight_template("a fine line", &ItemTarget::Web { url: "https://x.com/1".into() }, None, None, None, now(), None, None);
+        s.publish_highlight(template).await.unwrap();
+        settle().await;
+
+        // Someone else (no key of theirs) looking at this user.
+        let viewer = s.view_of(s.public_key());
+        assert!(!viewer.can_sign());
+        let list = viewer.reading_list_local().await;
+        assert_eq!(list.len(), 2, "public items only: {list:?}");
+        assert!(!list.iter().any(|i| i.target == ItemTarget::Event { id: "bb".repeat(32) }), "private item stays private");
+        let hs = viewer.highlights_by_author(false).await;
+        assert_eq!(hs.len(), 1);
+        assert_eq!(hs[0].text, "a fine line");
+        assert!(viewer.publish(EventTemplate { kind: 1, created_at: now(), tags: vec![], content: "x".into() }).await.is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
