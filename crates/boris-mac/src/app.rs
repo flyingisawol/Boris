@@ -326,10 +326,10 @@ struct PdfFindBar {
     nav: Retained<objc2_app_kit::NSSegmentedControl>,
 }
 
-/// Viewing someone else's profile is tinted this colour throughout (no
-/// highlight level uses green).
+/// Viewing someone else's profile is tinted this colour throughout: teal,
+/// a cousin of your own blue, used by no highlight level.
 fn viewing_color() -> Retained<NSColor> {
-    NSColor::systemGreenColor()
+    NSColor::systemTealColor()
 }
 
 /// A tinted rounded backdrop filling `parent` (behind its other subviews).
