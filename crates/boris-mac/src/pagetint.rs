@@ -1,32 +1,27 @@
-//! PDF pages on the reader's paper.
+//! PDFs on the reader's paper.
 //!
-//! PDFKit draws pages white. Each page gets an overlay view whose layer
-//! blends with the page beneath it (a compositing filter, so text stays at
-//! full Retina resolution):
+//! PDFKit draws white pages. The PDF view's own background is white too, so
+//! the whole pane — pages, the gaps between them, anything not drawn yet — is
+//! one white sheet. Two layers over the whole pane blend with it (compositing
+//! filters, so text stays at full Retina resolution):
 //! - light: *multiply* by the paper colour — white becomes paper, black text
 //!   stays black;
-//! - dark: *difference* with white — an exact invert (white page → black,
-//!   black text → white; images invert too, as in any dark PDF view) — then a
-//!   second "lift" layer right above it *adds* the dark paper colour, so the
-//!   page lands exactly on it. (One blend colour can't: 8-bit colours can't
-//!   express the value that would.)
+//! - dark: *difference* with white — an exact invert (white → black, black
+//!   text → white; images invert too, as in any dark PDF view) — then a
+//!   second layer *adds* the dark paper colour, so white lands exactly on it.
+//!   (One blend colour can't: 8-bit colours can't express the value.)
 //!
-//! Blend filters only see what's under them in the same parent, so the lift
-//! is a sibling of the overlay in PDFKit's page view, added when PDFKit puts
-//! the overlay on screen.
+//! Tinting the pane, not each page, leaves no page edges to keep aligned:
+//! nothing can flicker at page breaks while scrolling.
 //!
-//! The overlay sits above everything PDFKit draws on the page, highlights
-//! included, so in dark mode highlight colours go through [`for_page`] first:
-//! it picks the colour that comes out of the inversion as the intended one.
-
-use std::cell::{Cell, RefCell};
+//! The tint covers everything PDFKit draws, highlights included, so in dark
+//! mode highlight colours go through [`for_page`] first: it picks the colour
+//! that comes out of the inversion as the intended one.
 
 use objc2::rc::Retained;
-use objc2::runtime::NSObjectProtocol;
-use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{NSColor, NSColorSpace, NSView, NSWindowOrderingMode};
-use objc2_foundation::{NSObject, NSPoint};
-use objc2_pdf_kit::{PDFPage, PDFPageOverlayViewProvider, PDFView};
+use objc2_foundation::{NSPoint, NSRect};
 
 use crate::render::ns;
 
@@ -48,13 +43,13 @@ fn srgb(l: f64) -> f64 {
 }
 
 define_class!(
-    /// A layer over a page that lets every click through (selection, links).
+    /// A tint layer that lets every click through (selection, links, scrolling).
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[name = "BorisPageTint"]
-    struct PageTint;
+    #[name = "BorisPaneTint"]
+    struct TintLayer;
 
-    impl PageTint {
+    impl TintLayer {
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> *mut NSView {
             std::ptr::null_mut()
@@ -62,100 +57,47 @@ define_class!(
     }
 );
 
-/// One page's tint: the overlay PDFKit holds, and (once on screen) its lift.
-struct Page {
-    overlay: Retained<NSView>,
-    lift: Option<Retained<NSView>>,
+/// The two layers over the PDF pane.
+#[derive(Clone)]
+pub struct PaneTint {
+    base: Retained<NSView>,
+    lift: Retained<NSView>,
 }
 
-pub struct Tints {
-    dark: Cell<bool>,
-    pages: RefCell<Vec<Page>>,
-}
-
-define_class!(
-    /// Hands PDFKit a tint overlay for each page.
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "BorisPageTints"]
-    #[ivars = Tints]
-    pub struct PageTints;
-
-    unsafe impl NSObjectProtocol for PageTints {}
-
-    unsafe impl PDFPageOverlayViewProvider for PageTints {
-        #[unsafe(method_id(pdfView:overlayViewForPage:))]
-        fn overlay_for_page(&self, _view: &PDFView, _page: &PDFPage) -> Option<Retained<NSView>> {
-            let overlay = new_layer_view(self.mtm());
-            style_overlay(&overlay, self.ivars().dark.get());
-            // Kept, to restyle on a theme switch: PDFKit holds on to the
-            // overlays of pages it has shown.
-            let mut pages = self.ivars().pages.borrow_mut();
-            pages.push(Page { overlay: overlay.clone(), lift: None });
-            if pages.len() > 300 {
-                for p in pages.drain(..100) {
-                    if let Some(l) = p.lift {
-                        l.removeFromSuperview();
-                    }
-                }
-            }
-            Some(overlay)
-        }
-
-        #[unsafe(method(pdfView:willDisplayOverlayView:forPage:))]
-        fn will_display(&self, _view: &PDFView, overlay: &NSView, _page: &PDFPage) {
-            let Some(parent) = (unsafe { overlay.superview() }) else { return };
-            let mut pages = self.ivars().pages.borrow_mut();
-            let Some(page) = pages.iter_mut().find(|p| std::ptr::eq(&*p.overlay, overlay)) else { return };
-            let lift = page.lift.get_or_insert_with(|| new_layer_view(self.mtm()));
-            lift.setFrame(overlay.frame());
-            lift.setAutoresizingMask(overlay.autoresizingMask());
-            style_lift(lift, self.ivars().dark.get());
-            if unsafe { lift.superview() }.is_none_or(|s| !std::ptr::eq(&*s, &*parent)) {
-                lift.removeFromSuperview();
-                parent.addSubview_positioned_relativeTo(lift, NSWindowOrderingMode::Above, Some(overlay));
-            }
-        }
-
-        #[unsafe(method(pdfView:willEndDisplayingOverlayView:forPage:))]
-        fn will_end_display(&self, _view: &PDFView, overlay: &NSView, _page: &PDFPage) {
-            if let Some(page) = self.ivars().pages.borrow().iter().find(|p| std::ptr::eq(&*p.overlay, overlay)) {
-                if let Some(l) = &page.lift {
-                    l.removeFromSuperview();
-                }
-            }
-        }
-    }
-);
-
-impl PageTints {
-    pub fn new(mtm: MainThreadMarker, dark: bool) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(Tints { dark: Cell::new(dark), pages: RefCell::new(Vec::new()) });
-        unsafe { msg_send![super(this), init] }
+impl PaneTint {
+    /// Adds the tint to `parent`, just above `pdf_view` (whose siblings it
+    /// blends with). Hidden until [`show`](Self::show).
+    pub fn new(mtm: MainThreadMarker, parent: &NSView, pdf_view: &NSView) -> Self {
+        parent.setWantsLayer(true);
+        let base = layer_view(mtm);
+        let lift = layer_view(mtm);
+        parent.addSubview_positioned_relativeTo(&base, NSWindowOrderingMode::Above, Some(pdf_view));
+        parent.addSubview_positioned_relativeTo(&lift, NSWindowOrderingMode::Above, Some(&base));
+        let tint = PaneTint { base, lift };
+        tint.show(false, false);
+        tint
     }
 
-    /// Puts the tints on `view`'s pages, for the current theme; again after
-    /// a theme switch (existing overlays are restyled in place).
-    pub fn install(this: &Retained<Self>, view: &PDFView, dark: bool) {
-        this.ivars().dark.set(dark);
-        for p in this.ivars().pages.borrow().iter() {
-            style_overlay(&p.overlay, dark);
-            if let Some(l) = &p.lift {
-                style_lift(l, dark);
-            }
-        }
-        unsafe {
-            if view.pageOverlayViewProvider().is_none() {
-                view.setPageOverlayViewProvider(Some(objc2::runtime::ProtocolObject::from_ref(&**this)));
-            }
-            // Shadows would grey the paper around each page.
-            view.enablePageShadows(false);
+    pub fn set_frame(&self, frame: NSRect) {
+        self.base.setFrame(frame);
+        self.lift.setFrame(frame);
+    }
+
+    /// Shows the tint for the theme (`visible` = a PDF is on screen).
+    pub fn show(&self, visible: bool, dark: bool) {
+        self.base.setHidden(!visible);
+        self.lift.setHidden(!visible || !dark);
+        if dark {
+            blend(&self.base, [255.0; 3], "CIDifferenceBlendMode");
+            blend(&self.lift, DARK, "CILinearDodgeBlendMode");
+        } else {
+            blend(&self.base, LIGHT, "CIMultiplyBlendMode");
         }
     }
 }
 
-fn new_layer_view(mtm: MainThreadMarker) -> Retained<NSView> {
-    let view: Retained<PageTint> = unsafe { msg_send![PageTint::alloc(mtm), init] };
+fn layer_view(mtm: MainThreadMarker) -> Retained<NSView> {
+    let view: Retained<TintLayer> = unsafe { msg_send![TintLayer::alloc(mtm), init] };
     view.setWantsLayer(true);
     Retained::into_super(view)
 }
@@ -167,21 +109,6 @@ fn blend(view: &NSView, rgb: [f64; 3], filter: &str) {
     layer.setBackgroundColor(Some(&color));
     if let Some(f) = unsafe { objc2_core_image::CIFilter::filterWithName(&ns(filter)) } {
         unsafe { layer.setCompositingFilter(Some(&f)) };
-    }
-}
-
-fn style_overlay(view: &NSView, dark: bool) {
-    if dark {
-        blend(view, [255.0; 3], "CIDifferenceBlendMode");
-    } else {
-        blend(view, LIGHT, "CIMultiplyBlendMode");
-    }
-}
-
-fn style_lift(view: &NSView, dark: bool) {
-    view.setHidden(!dark);
-    if dark {
-        blend(view, DARK, "CILinearDodgeBlendMode");
     }
 }
 

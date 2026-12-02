@@ -302,8 +302,8 @@ struct Ui {
     reader: Retained<NSTextView>,
     /// Shows a PDF's pages, in place of `reader`.
     pdf_view: Retained<objc2_pdf_kit::PDFView>,
-    /// Tints the PDF's pages to the reader's paper (see `pagetint`).
-    page_tints: Retained<crate::pagetint::PageTints>,
+    /// Tints the PDF pane to the reader's paper (see `pagetint`).
+    pdf_tint: crate::pagetint::PaneTint,
     /// Find bar over the PDF (search field, "3 of 12", ‹ ›, Done).
     pdf_find: PdfFindBar,
     panel: Retained<NSTextView>,
@@ -1685,7 +1685,10 @@ impl Controller {
             e.reader_scroll.setHidden(true);
             e.feed.setHidden(false);
         }
-        self.ui(|ui| ui.pdf_view.setHidden(true));
+        self.ui(|ui| {
+            ui.pdf_view.setHidden(true);
+            ui.pdf_tint.show(false, false);
+        });
         self.ui(|ui| {
             unsafe { ui.table.deselectAll(None) };
             ui.highlight_button.setHidden(true);
@@ -1737,6 +1740,7 @@ impl Controller {
         }
         self.ui(|ui| {
             ui.pdf_view.setHidden(!pdf);
+            ui.pdf_tint.show(pdf, is_dark(mtm()));
             if !pdf {
                 unsafe { ui.pdf_view.setDocument(None) };
             }
@@ -2270,6 +2274,9 @@ impl Controller {
             let v = objc2_pdf_kit::PDFView::initWithFrame(objc2_pdf_kit::PDFView::alloc(mtm), rect(0.0, 0.0, 640.0, 720.0));
             v.setAutoScales(true);
             v.setDisplayMode(objc2_pdf_kit::PDFDisplayMode::SinglePageContinuous);
+            // Always light: the pane's tint inverts it in dark mode, so its
+            // dark-on-light scroller comes out light-on-dark.
+            objc2_app_kit::NSAppearanceCustomization::setAppearance(&*v, objc2_app_kit::NSAppearance::appearanceNamed(objc2_app_kit::NSAppearanceNameAqua).as_deref());
             v.setDisplaysPageBreaks(true);
             v.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
             v.setHidden(true);
@@ -2450,10 +2457,11 @@ impl Controller {
         let sidebar_item = NSSplitViewItem::sidebarWithViewController(&view_controller(mtm, &sidebar));
         sidebar_item.setMinimumThickness(240.0);
         sidebar_item.setMaximumThickness(460.0);
-        let page_tints = crate::pagetint::PageTints::new(mtm, false);
         let middle = self.build_explore(mtm, &reader_scroll);
         pdf_view.setFrame(middle.bounds());
         middle.addSubview(&pdf_view);
+        let pdf_tint = crate::pagetint::PaneTint::new(mtm, &middle, &pdf_view);
+        pdf_tint.set_frame(middle.bounds());
         let b = middle.bounds();
         pdf_find.bar.setFrame(rect(0.0, b.size.height - FIND_BAR_HEIGHT, b.size.width, FIND_BAR_HEIGHT));
         middle.addSubview(&pdf_find.bar);
@@ -2550,7 +2558,7 @@ impl Controller {
         window.makeKeyAndOrderFront(None);
         app.activate();
 
-        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, profile_bar, profile_label, save_column, reader_bar, feed_back, status, reader, pdf_view, page_tints, pdf_find, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
+        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, profile_bar, profile_label, save_column, reader_bar, feed_back, status, reader, pdf_view, pdf_tint, pdf_find, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
         // The toolbar asks its delegate for items now, so attach it once
         // the views (including the theme item) are in place.
         window.setToolbar(Some(&toolbar));
@@ -4221,6 +4229,7 @@ impl Controller {
             }
             let content = rect(0.0, 0.0, b.size.width, top.max(0.0));
             ui.pdf_view.setFrame(content);
+            ui.pdf_tint.set_frame(content);
             if let Some(scroll) = ui.reader.enclosingScrollView() {
                 scroll.setFrame(content);
             }
@@ -4322,8 +4331,12 @@ impl Controller {
     fn place_pdf_highlight_button(&self, show: bool) {
         self.ui(|ui| unsafe {
             let button = &ui.highlight_button;
-            let view: &NSView = &ui.pdf_view;
-            if !button.superview().is_some_and(|s| std::ptr::eq(&*s, view)) {
+            // On the pane, above the PDF's tint (inside the PDF view it would
+            // be tinted — inverted in dark mode — with the pages).
+            let Some(pane) = ui.pdf_view.superview() else { return };
+            let view: &NSView = &pane;
+            let is_top = view.subviews().lastObject().is_some_and(|v| std::ptr::eq(&*v, &***button as &NSView));
+            if !button.superview().is_some_and(|s| std::ptr::eq(&*s, view)) || !is_top {
                 button.removeFromSuperview();
                 view.addSubview(button);
             }
@@ -4334,8 +4347,10 @@ impl Controller {
             };
             let lines = sel.selectionsByLine();
             let (Some(line), Some(page)) = (lines.firstObject(), sel.pages().firstObject()) else { return };
-            let r = ui.pdf_view.convertRect_fromPage(line.boundsForPage(&page), &page);
+            let in_pdf = ui.pdf_view.convertRect_fromPage(line.boundsForPage(&page), &page);
+            let r = view.convertRect_fromView(in_pdf, Some(&ui.pdf_view));
             let size = button.frame().size;
+            let pdf_frame = ui.pdf_view.frame();
             let bounds = view.bounds();
             // Above the line (below it if there's no room), kept inside the view.
             let (above, below) = if view.isFlipped() {
@@ -4343,7 +4358,9 @@ impl Controller {
             } else {
                 (r.origin.y + r.size.height + 6.0, r.origin.y - size.height - 6.0)
             };
-            let fits = |y: f64| y >= 0.0 && y + size.height <= bounds.size.height;
+            // Within the PDF's part of the pane (not over the bars above it).
+            let fits = |y: f64| y >= pdf_frame.origin.y && y + size.height <= pdf_frame.origin.y + pdf_frame.size.height;
+            let _ = bounds;
             let y = if fits(above) { above } else { below };
             let x = r.origin.x.clamp(4.0, (bounds.size.width - size.width - 4.0).max(4.0));
             // Scrolled out of sight: hide until it's back.
@@ -5514,10 +5531,13 @@ impl Controller {
             if let Some(scroll) = ui.reader.enclosingScrollView() {
                 scroll.setBackgroundColor(&color);
             }
-            // Around a PDF's pages: the same paper as articles; the pages
-            // themselves are tinted to it.
-            unsafe { ui.pdf_view.setBackgroundColor(&crate::paper::flat(is_dark(mtm()))) };
-            crate::pagetint::PageTints::install(&ui.page_tints, &ui.pdf_view, is_dark(mtm()));
+            // The PDF pane is one white sheet (pages and the gaps between
+            // them), tinted to the paper as a whole.
+            unsafe {
+                ui.pdf_view.setBackgroundColor(&NSColor::whiteColor());
+                ui.pdf_view.enablePageShadows(false);
+            }
+            ui.pdf_tint.show(!ui.pdf_view.isHidden(), is_dark(mtm()));
         });
         // Highlight colours on a PDF depend on the tint.
         if self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.pdf.is_some()) {
