@@ -26,7 +26,7 @@ use objc2_app_kit::{
     NSImage, NSLineBreakMode, NSMenu, NSMenuItem, NSScrollView, NSSplitViewController, NSSplitViewItem,
     NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSTextField,
     NSTextFieldCell, NSTextView, NSTextViewDelegate, NSView, NSViewController, NSWindow, NSWindowStyleMask,
-    NSWorkspace, NSTextDelegate, NSToolbarDelegate, NSMenuDelegate,
+    NSWorkspace, NSTextDelegate, NSToolbarDelegate, NSMenuDelegate, NSTextFieldDelegate, NSSearchFieldDelegate,
 };
 use objc2_foundation::{
     NSAttributedString, NSData, NSInteger, NSMutableAttributedString, NSNotification, NSNotificationCenter, NSObject,
@@ -99,6 +99,8 @@ enum Msg {
     DevToggleTheme,
     /// Development: select reader text (UTF-16 location, length).
     DevSelectText(usize, usize),
+    /// Development: Edit → Find… then search for this text.
+    DevFind(String),
     /// Development: click highlight `i` in the highlights column.
     DevFocusHighlight(usize),
     /// Development: press play on audio player `i`.
@@ -273,6 +275,8 @@ struct Ui {
     reader: Retained<NSTextView>,
     /// Shows a PDF's pages, in place of `reader`.
     pdf_view: Retained<objc2_pdf_kit::PDFView>,
+    /// Find bar over the PDF (search field, "3 of 12", ‹ ›, Done).
+    pdf_find: PdfFindBar,
     panel: Retained<NSTextView>,
     theme_item: Retained<objc2_app_kit::NSToolbarItem>,
     highlight_button: Retained<objc2_app_kit::NSBox>,
@@ -284,6 +288,17 @@ struct Ui {
     hl_count: Retained<NSTextField>,
     hl_toggle_item: Retained<objc2_app_kit::NSToolbarItem>,
 }
+
+#[derive(Clone)]
+struct PdfFindBar {
+    bar: Retained<NSView>,
+    field: Retained<objc2_app_kit::NSSearchField>,
+    count: Retained<NSTextField>,
+    nav: Retained<objc2_app_kit::NSSegmentedControl>,
+}
+
+/// Height of the PDF find bar.
+const FIND_BAR_HEIGHT: f64 = 34.0;
 
 struct Current {
     item: ReadingItem,
@@ -309,6 +324,8 @@ struct Current {
     pdf: Option<std::rc::Rc<crate::pdf::Pdf>>,
     /// PDF selections of anchored highlights, parallel to `highlights`.
     pdf_selections: Vec<Option<Retained<objc2_pdf_kit::PDFSelection>>>,
+    /// Find in the PDF: the query, its matches, and which one is current.
+    pdf_find: Option<(String, Vec<Retained<objc2_pdf_kit::PDFSelection>>, usize)>,
 }
 
 /// An inline audio player laid over its placeholder in the reader text.
@@ -521,7 +538,31 @@ define_class!(
         }
     }
 
-    unsafe impl NSControlTextEditingDelegate for Controller {}
+    unsafe impl NSControlTextEditingDelegate for Controller {
+        /// In the PDF find field: Escape closes the bar, ⇧Return finds the previous match.
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn control_command(&self, control: &objc2_app_kit::NSControl, _tv: &NSTextView, command: Sel) -> objc2::runtime::Bool {
+            let is_find = self.ui(|ui| std::ptr::eq(control, &**ui.pdf_find.field as &objc2_app_kit::NSControl)).unwrap_or(false);
+            if !is_find {
+                return objc2::runtime::Bool::NO;
+            }
+            if command == sel!(cancelOperation:) {
+                self.close_pdf_find();
+                return objc2::runtime::Bool::YES;
+            }
+            if command == sel!(insertNewline:) {
+                self.pdf_find_search();
+                return objc2::runtime::Bool::YES;
+            }
+            if command == sel!(insertBacktab:) || command == sel!(insertNewlineIgnoringFieldEditor:) {
+                self.pdf_find_step(-1);
+                return objc2::runtime::Bool::YES;
+            }
+            objc2::runtime::Bool::NO
+        }
+    }
+    unsafe impl NSTextFieldDelegate for Controller {}
+    unsafe impl NSSearchFieldDelegate for Controller {}
     unsafe impl NSTextDelegate for Controller {}
 
     unsafe impl NSTextViewDelegate for Controller {
@@ -805,6 +846,31 @@ define_class!(
             self.undo_last_change();
         }
 
+        /// Edit → Find…, Find Next/Previous. Reaches here when nothing in the
+        /// responder chain took it (e.g. focus is on the reading list, or a
+        /// PDF is shown): sends it to whatever is open in the middle.
+        #[unsafe(method(performTextFinderAction:))]
+        fn action_find(&self, sender: Option<&AnyObject>) {
+            let tag = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()).map(|m| m.tag()).unwrap_or(1);
+            self.find(tag, sender);
+        }
+
+        #[unsafe(method(pdfFind:))]
+        fn action_pdf_find(&self, _sender: Option<&AnyObject>) {
+            self.pdf_find_search();
+        }
+
+        #[unsafe(method(pdfFindNav:))]
+        fn action_pdf_find_nav(&self, sender: Option<&AnyObject>) {
+            let seg = sender.and_then(|s| s.downcast_ref::<objc2_app_kit::NSSegmentedControl>()).map(|c| c.selectedSegment()).unwrap_or(1);
+            self.pdf_find_step(if seg == 0 { -1 } else { 1 });
+        }
+
+        #[unsafe(method(pdfFindDone:))]
+        fn action_pdf_find_done(&self, _sender: Option<&AnyObject>) {
+            self.close_pdf_find();
+        }
+
         #[unsafe(method(pdfScrolled:))]
         fn action_pdf_scrolled(&self, _n: &NSNotification) {
             let shown = self.ui(|ui| !ui.highlight_button.isHidden() || unsafe { ui.pdf_view.currentSelection() }.is_some()).unwrap_or(false);
@@ -1042,6 +1108,8 @@ impl Controller {
         let text = scroll.documentView().and_then(|v| v.downcast::<NSTextView>().ok()).expect("text view");
         text.setEditable(false);
         text.setSelectable(true);
+        text.setUsesFindBar(true);
+        text.setIncrementalSearchingEnabled(true);
         text.setTextContainerInset(NSSize::new(48.0, 20.0));
         unsafe {
             let keys: [&objc2_foundation::NSAttributedStringKey; 1] = [objc2_app_kit::NSCursorAttributeName];
@@ -1176,6 +1244,7 @@ impl Controller {
 
     /// Shows the PDF pane (`true`) or the text reader in the middle column.
     fn show_pdf_pane(&self, pdf: bool) {
+        self.close_pdf_find();
         if let Some(e) = self.explore_ui() {
             e.reader_scroll.setHidden(pdf);
         }
@@ -1572,6 +1641,48 @@ impl Controller {
             v
         };
 
+        let pdf_find = {
+            let target: &AnyObject = self;
+            let w = 640.0;
+            let bar = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 720.0 - FIND_BAR_HEIGHT, w, FIND_BAR_HEIGHT));
+            bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin);
+            bar.setHidden(true);
+            let field = objc2_app_kit::NSSearchField::initWithFrame(objc2_app_kit::NSSearchField::alloc(mtm), rect(10.0, 6.0, 260.0, 22.0));
+            field.setPlaceholderString(Some(&ns("Find in PDF")));
+            unsafe {
+                field.setTarget(Some(target));
+                field.setAction(Some(sel!(pdfFind:)));
+                field.setDelegate(Some(ProtocolObject::from_ref(self)));
+            }
+            bar.addSubview(&field);
+            let count = NSTextField::labelWithString(&ns(""), mtm);
+            count.setFrame(rect(278.0, 9.0, 110.0, 16.0));
+            count.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            count.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            bar.addSubview(&count);
+            let images: Vec<Retained<NSImage>> = [("chevron.left", "Previous match"), ("chevron.right", "Next match")]
+                .iter()
+                .filter_map(|(sym, l)| NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(sym), Some(&ns(l))))
+                .collect();
+            let nav = unsafe {
+                objc2_app_kit::NSSegmentedControl::segmentedControlWithImages_trackingMode_target_action(
+                    &objc2_foundation::NSArray::from_retained_slice(&images),
+                    objc2_app_kit::NSSegmentSwitchTracking::Momentary,
+                    Some(target),
+                    Some(sel!(pdfFindNav:)),
+                    mtm,
+                )
+            };
+            nav.setFrame(rect(w - 140.0, 5.0, 64.0, 24.0));
+            nav.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+            bar.addSubview(&nav);
+            let done = unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("Done"), Some(target), Some(sel!(pdfFindDone:)), mtm) };
+            done.setFrame(rect(w - 68.0, 4.0, 60.0, 26.0));
+            done.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+            bar.addSubview(&done);
+            PdfFindBar { bar, field, count, nav }
+        };
+
         // Floating "Highlight" button, shown above a selection in the reader.
         let highlight_button = {
             // Drawn as our own pill (a filled box) rather than a tinted system
@@ -1647,6 +1758,9 @@ impl Controller {
         let middle = self.build_explore(mtm, &reader_scroll);
         pdf_view.setFrame(middle.bounds());
         middle.addSubview(&pdf_view);
+        let b = middle.bounds();
+        pdf_find.bar.setFrame(rect(0.0, b.size.height - FIND_BAR_HEIGHT, b.size.width, FIND_BAR_HEIGHT));
+        middle.addSubview(&pdf_find.bar);
         let reader_item = NSSplitViewItem::splitViewItemWithViewController(&view_controller(mtm, &middle));
         reader_item.setMinimumThickness(420.0);
         let panel_item = NSSplitViewItem::inspectorWithViewController(&view_controller(mtm, &panel_scroll));
@@ -1736,7 +1850,7 @@ impl Controller {
         window.makeKeyAndOrderFront(None);
         app.activate();
 
-        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, status, reader, pdf_view, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
+        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, status, reader, pdf_view, pdf_find, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
         // The toolbar asks its delegate for items now, so attach it once
         // the views (including the theme item) are in place.
         window.setToolbar(Some(&toolbar));
@@ -1788,6 +1902,7 @@ impl Controller {
         self.schedule_dev_focus();
         self.schedule_dev_play();
         self.schedule_dev_jump();
+        self.schedule_dev_find();
         if let Some(pk) = std::env::var("BORIS_READONLY_NPUB").ok().and_then(|n| boris_nostr::parse_public_key(&n)) {
             self.set_status("Connecting (read-only)…");
             // BORIS_DEV_SIGNIN_DELAY simulates the time a new user spends signing in.
@@ -1878,6 +1993,17 @@ impl Controller {
         spawn(async move {
             tokio::time::sleep(Duration::from_secs_f64(v[0])).await;
             post(Msg::DevSelectText(v[1] as usize, v[2] as usize));
+        });
+    }
+
+    /// Development: `BORIS_DEV_FIND=secs,text` uses Edit → Find… to search.
+    fn schedule_dev_find(&self) {
+        let Ok(spec) = std::env::var("BORIS_DEV_FIND") else { return };
+        let Some((secs, text)) = spec.split_once(',') else { return };
+        let (Ok(secs), text) = (secs.parse::<f64>(), text.to_string()) else { return };
+        spawn(async move {
+            tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+            post(Msg::DevFind(text));
         });
     }
 
@@ -2153,6 +2279,19 @@ impl Controller {
             Msg::DevFocusHighlight(i) => self.reveal_highlight(i),
             Msg::DevPlayAudio(i) => self.toggle_audio(i),
             Msg::DevJump(id) => self.jump_to_anchor(&id),
+            Msg::DevFind(text) => {
+                // The menu's own path: first responder, up the chain.
+                let app = NSApplication::sharedApplication(mtm());
+                let item = app.mainMenu().and_then(|m| m.itemWithTitle(&ns("Edit"))).and_then(|e| e.submenu()).and_then(|e| e.itemWithTitle(&ns("Find…")));
+                let handled = unsafe { app.sendAction_to_from(sel!(performTextFinderAction:), None, item.as_deref().map(|i| i as &AnyObject)) };
+                let bar = self.explore_ui().map(|e| objc2_app_kit::NSTextFinderBarContainer::isFindBarVisible(&*e.reader_scroll));
+                boris_nostr::log(|| format!("DEV find: menu action handled={handled}; reader find bar visible {bar:?}"));
+                let pdf_bar = self.ui(|ui| !ui.pdf_find.bar.isHidden()).unwrap_or(false);
+                if pdf_bar {
+                    self.ui(|ui| ui.pdf_find.field.setStringValue(&ns(&text)));
+                    self.pdf_find_search();
+                }
+            }
             Msg::DevSelectText(loc, len) => {
                 let pdf = self.ivars().state.borrow().current.as_ref().and_then(|c| c.pdf.clone());
                 if let Some(sel) = pdf.as_ref().and_then(|p| p.selection(NSRange::new(loc, len))) {
@@ -2641,7 +2780,7 @@ impl Controller {
         let (item, gen, session, library) = {
             let mut state = self.ivars().state.borrow_mut();
             state.gen += 1;
-            state.current = Some(Current { item: item.clone(), doc: None, rendered: None, highlights: None, anchors: vec![], highlight_target: None, source_author: None, focused: None, focus_strength: 0.0, fade_token: 0, audio_cards: vec![], pinned: vec![], pdf: None, pdf_selections: vec![] });
+            state.current = Some(Current { item: item.clone(), doc: None, rendered: None, highlights: None, anchors: vec![], highlight_target: None, source_author: None, focused: None, focus_strength: 0.0, fade_token: 0, audio_cards: vec![], pinned: vec![], pdf: None, pdf_selections: vec![], pdf_find: None });
             (item, state.gen, state.session.clone(), state.library.clone())
         };
         let (Some(session), Some(library)) = (session, library) else {
@@ -3049,8 +3188,19 @@ impl Controller {
         // The focused one last, so it's drawn on top.
         tinted.sort_by_key(|(f, _)| *f);
         let anchors = cur.anchors.clone();
+        let mut list: Vec<Retained<objc2_pdf_kit::PDFSelection>> = tinted.into_iter().map(|(_, s)| s).collect();
+        // Find matches over everything: all of them soft, the current one strong.
+        if let Some((_, matches, at)) = &cur.pdf_find {
+            for (i, m) in matches.iter().enumerate() {
+                let alpha = if i == *at { 0.75 } else { 0.3 };
+                unsafe { m.setColor(Some(&NSColor::systemYellowColor().colorWithAlphaComponent(alpha))) };
+                list.push(m.clone());
+            }
+            if let Some(m) = matches.get(*at) {
+                list.push(m.clone());
+            }
+        }
         drop(state);
-        let list: Vec<Retained<objc2_pdf_kit::PDFSelection>> = tinted.into_iter().map(|(_, s)| s).collect();
         self.ui(|ui| unsafe { ui.pdf_view.setHighlightedSelections(Some(&objc2_foundation::NSArray::from_retained_slice(&list))) });
         if anchor {
             self.show_panel(&highlights, &anchors);
@@ -3137,6 +3287,125 @@ impl Controller {
             button.setFrameOrigin(NSPoint::new(x, y));
             button.setHidden(false);
         });
+    }
+
+    /// Find (tag 1), Find Next (2), Find Previous (3) in whatever is open.
+    fn find(&self, tag: NSInteger, sender: Option<&AnyObject>) {
+        let pdf = self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.pdf.is_some());
+        let feed = self.ivars().state.borrow().explore.visible;
+        if pdf && !feed {
+            match tag {
+                2 => self.pdf_find_step(1),
+                3 => self.pdf_find_step(-1),
+                _ => self.open_pdf_find(),
+            }
+            return;
+        }
+        // Text (the reader, or the feed): the standard macOS find bar.
+        let text = if feed { self.explore_ui().map(|e| e.text) } else { self.ui(|ui| ui.reader.clone()) };
+        let Some(text) = text else { return };
+        self.ui(|ui| ui.window.makeFirstResponder(Some(&text)));
+        // The find bar reads the action from the sender's tag. A plain item
+        // carries it: the finder declines a sender set up for another action.
+        let _ = sender;
+        let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm()), &ns("Find"), None, &ns("")) };
+        item.setTag(tag);
+        let _: () = unsafe { msg_send![&*text, performTextFinderAction: &*item] };
+    }
+
+    fn open_pdf_find(&self) {
+        self.ui(|ui| {
+            if ui.pdf_find.bar.isHidden() {
+                ui.pdf_find.bar.setHidden(false);
+                if let Some(middle) = unsafe { ui.pdf_view.superview() } {
+                    let b = middle.bounds();
+                    ui.pdf_view.setFrame(rect(0.0, 0.0, b.size.width, b.size.height - FIND_BAR_HEIGHT));
+                }
+            }
+            ui.window.makeFirstResponder(Some(&ui.pdf_find.field));
+            if let Some(editor) = ui.pdf_find.field.currentEditor() {
+                unsafe { editor.selectAll(None) };
+            }
+        });
+    }
+
+    /// Hides the PDF find bar and clears its matches.
+    fn close_pdf_find(&self) {
+        let had = self.ivars().state.borrow_mut().current.as_mut().and_then(|c| c.pdf_find.take()).is_some();
+        self.ui(|ui| {
+            if !ui.pdf_find.bar.isHidden() {
+                ui.pdf_find.bar.setHidden(true);
+                if let Some(middle) = unsafe { ui.pdf_view.superview() } {
+                    ui.pdf_view.setFrame(middle.bounds());
+                }
+                ui.window.makeFirstResponder(Some(&ui.pdf_view));
+            }
+        });
+        if had {
+            self.apply_pdf_highlights(false);
+        }
+    }
+
+    /// Searches the PDF for the find field's text (Return again = next match).
+    fn pdf_find_search(&self) {
+        let Some(query) = self.ui(|ui| ui.pdf_find.field.stringValue().to_string()) else { return };
+        let query = query.trim().to_string();
+        let same = self.ivars().state.borrow().current.as_ref().and_then(|c| c.pdf_find.as_ref()).is_some_and(|(q, _, _)| *q == query);
+        if same && !query.is_empty() {
+            self.pdf_find_step(1);
+            return;
+        }
+        let pdf = self.ivars().state.borrow().current.as_ref().and_then(|c| c.pdf.clone());
+        let Some(pdf) = pdf else { return };
+        let matches: Vec<Retained<objc2_pdf_kit::PDFSelection>> = if query.is_empty() {
+            Vec::new()
+        } else {
+            let options = objc2_foundation::NSStringCompareOptions::CaseInsensitiveSearch | objc2_foundation::NSStringCompareOptions::DiacriticInsensitiveSearch;
+            unsafe { pdf.doc.findString_withOptions(&ns(&query), options) }.to_vec()
+        };
+        if let Some(cur) = self.ivars().state.borrow_mut().current.as_mut() {
+            cur.pdf_find = (!query.is_empty()).then(|| (query.clone(), matches, 0));
+        }
+        self.show_pdf_match();
+    }
+
+    /// Moves to the next (`1`) or previous (`-1`) match, wrapping.
+    fn pdf_find_step(&self, delta: isize) {
+        let has = {
+            let mut state = self.ivars().state.borrow_mut();
+            match state.current.as_mut().and_then(|c| c.pdf_find.as_mut()) {
+                Some((_, m, i)) if !m.is_empty() => {
+                    *i = (*i as isize + delta).rem_euclid(m.len() as isize) as usize;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if has {
+            self.show_pdf_match();
+        } else {
+            self.open_pdf_find();
+        }
+    }
+
+    /// Shows the find count, tints the matches and scrolls to the current one.
+    fn show_pdf_match(&self) {
+        let (label, current) = {
+            let state = self.ivars().state.borrow();
+            match state.current.as_ref().and_then(|c| c.pdf_find.as_ref()) {
+                None => (String::new(), None),
+                Some((_, m, _)) if m.is_empty() => ("Not found".to_string(), None),
+                Some((_, m, i)) => (format!("{} of {}", i + 1, m.len()), Some(m[*i].clone())),
+            }
+        };
+        self.ui(|ui| {
+            ui.pdf_find.count.setStringValue(&ns(&label));
+            ui.pdf_find.nav.setEnabled(current.is_some());
+        });
+        self.apply_pdf_highlights(false);
+        if let Some(sel) = current {
+            self.ui(|ui| unsafe { ui.pdf_view.goToSelection(&sel) });
+        }
     }
 
     /// The Highlight button over a PDF selection, above its first line. It
@@ -4482,10 +4751,14 @@ fn build_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     add_item(mtm, &edit, "Highlight Selection", Some(sel!(highlightSelection:)), "h", shift_cmd);
     add_item(mtm, &edit, "Highlight with Comment\u{2026}", Some(sel!(highlightWithComment:)), "h", shift_cmd | NSEventModifierFlags::Option);
     edit.addItem(&NSMenuItem::separatorItem(mtm));
-    let find = add_item(mtm, &edit, "Find…", Some(sel!(performFindPanelAction:)), "f", cmd);
+    // Text-finder actions (tags: 1 show, 2 next, 3 previous): the reader's
+    // find bar takes these; a PDF's find bar is handled by the controller.
+    let find = add_item(mtm, &edit, "Find…", Some(sel!(performTextFinderAction:)), "f", cmd);
     find.setTag(1);
-    let next = add_item(mtm, &edit, "Find Next", Some(sel!(performFindPanelAction:)), "g", cmd);
+    let next = add_item(mtm, &edit, "Find Next", Some(sel!(performTextFinderAction:)), "g", cmd);
     next.setTag(2);
+    let previous = add_item(mtm, &edit, "Find Previous", Some(sel!(performTextFinderAction:)), "g", shift_cmd);
+    previous.setTag(3);
 
     let view = submenu(mtm, &bar, "View");
     add_item(mtm, &view, "Explore Highlights", Some(sel!(showExplore:)), "e", shift_cmd);
