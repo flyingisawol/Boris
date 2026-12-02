@@ -114,6 +114,8 @@ enum Msg {
     DevFind(String),
     /// Development: send this action (a selector name) up the responder chain.
     DevAction(String),
+    /// Development: type into the save field and press Return.
+    DevField(String),
     /// Development: click highlight `i` in the highlights column.
     DevFocusHighlight(usize),
     /// Development: press play on audio player `i`.
@@ -1408,21 +1410,34 @@ impl Controller {
     /// File → View Profile…: asks for an npub, nprofile or NIP-05 address.
     fn prompt_view_profile(&self) {
         let Some(input) = prompt_profile(mtm()) else { return };
-        let input = input.trim().trim_start_matches("nostr:").to_string();
-        if input.is_empty() {
-            return;
-        }
-        if let Some(pk) = boris_nostr::parse_public_key(&input) {
-            self.view_profile(pk);
-            return;
-        }
-        if input.contains('@') || input.contains('.') {
-            self.set_status(&format!("Looking up {input}\u{2026}"));
-            let http = self.ivars().state.borrow().reader.http().clone();
-            spawn(async move { post(Msg::ProfileResolved(resolve_nip05(&http, &input).await)) });
+        let input = input.trim().to_string();
+        if input.is_empty() || self.open_profile_input(&input, true) {
             return;
         }
         alert(mtm(), "That isn't a profile", "Paste an npub (npub1…), an nprofile, or a NIP-05 address like name@example.com.");
+    }
+
+    /// Opens the profile `input` names, if it names one: an npub or
+    /// nprofile (optionally `nostr:`), or a NIP-05 address (`name@domain`;
+    /// a bare `domain` too when `bare_domain`). Returns whether it did.
+    fn open_profile_input(&self, input: &str, bare_domain: bool) -> bool {
+        let input = input.trim().trim_start_matches("nostr:");
+        let lower = input.to_ascii_lowercase();
+        if lower.starts_with("npub1") || lower.starts_with("nprofile1") {
+            match boris_nostr::parse_public_key(input) {
+                Some(pk) => self.view_profile(pk),
+                None => alert(mtm(), "That npub isn't valid", "Check that the whole npub was pasted."),
+            }
+            return true;
+        }
+        if looks_like_nip05(input) || (bare_domain && !input.contains(' ') && input.contains('.') && !input.contains('/')) {
+            self.set_status(&format!("Looking up {input}\u{2026}"));
+            let http = self.ivars().state.borrow().reader.http().clone();
+            let address = input.to_string();
+            spawn(async move { post(Msg::ProfileResolved(resolve_nip05(&http, &address).await)) });
+            return true;
+        }
+        false
     }
 
     /// Shows someone's public reading list (in the sidebar, in place of
@@ -2062,7 +2077,7 @@ impl Controller {
         // Sidebar: save field (front and centre), reading list, status line.
         let sidebar = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, 320.0, 720.0));
         let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(12.0, 680.0, 296.0, 28.0));
-        field.setPlaceholderString(Some(&ns("Save a link — paste and press Return")));
+        field.setPlaceholderString(Some(&ns("Paste a link to save, or an npub to view")));
         field.setFont(Some(&NSFont::systemFontOfSize(13.0)));
         field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin);
         unsafe {
@@ -2592,6 +2607,15 @@ impl Controller {
                 post(Msg::DevAction(action));
             });
         }
+        // Development: BORIS_DEV_FIELD=secs,text types into the save field and presses Return.
+        if let Some((secs, text)) = std::env::var("BORIS_DEV_FIELD").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.to_string(), b.to_string()))) {
+            if let Ok(secs) = secs.parse::<f64>() {
+                spawn(async move {
+                    tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                    post(Msg::DevField(text));
+                });
+            }
+        }
         // Development: BORIS_DEV_VIEW_PROFILE=secs,npub opens a profile.
         if let Some((secs, who)) = std::env::var("BORIS_DEV_VIEW_PROFILE").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.to_string(), b.to_string()))) {
             if let (Ok(secs), Some(pk)) = (secs.parse::<f64>(), boris_nostr::parse_public_key(&who)) {
@@ -3103,6 +3127,10 @@ impl Controller {
             Msg::DevFocusHighlight(i) => self.reveal_highlight(i),
             Msg::DevPlayAudio(i) => self.toggle_audio(i),
             Msg::DevJump(id) => self.jump_to_anchor(&id),
+            Msg::DevField(text) => {
+                self.ui(|ui| ui.field.setStringValue(&ns(&text)));
+                self.save_link();
+            }
             Msg::DevAction(name) => {
                 let sel = Sel::register(&std::ffi::CString::new(name).unwrap_or_default());
                 let app = NSApplication::sharedApplication(mtm());
@@ -4772,6 +4800,11 @@ impl Controller {
         if url.is_empty() {
             return;
         }
+        // An npub, nprofile or NIP-05 address: open that profile instead.
+        if self.open_profile_input(&url, false) {
+            self.ui(|ui| ui.field.setStringValue(&ns("")));
+            return;
+        }
         let url = if url.contains("://") { url } else { format!("https://{url}") };
         if web_bookmark_identifier(&url).is_err() {
             alert(mtm(), "That isn't a link", "Paste a full web address, like https://example.com/article.");
@@ -5615,6 +5648,19 @@ fn prompt_profile(mtm: MainThreadMarker) -> Option<String> {
     (a.runModal() == NSAlertFirstButtonReturn).then(|| field.stringValue().to_string())
 }
 
+/// `name@example.com`: a NIP-05 address (not a URL, no spaces).
+fn looks_like_nip05(s: &str) -> bool {
+    let Some((name, domain)) = s.split_once('@') else { return false };
+    !s.contains("://")
+        && !s.contains(char::is_whitespace)
+        && !name.is_empty()
+        && !name.contains('/')
+        && domain.contains('.')
+        && !domain.contains('/')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+}
+
 /// "npub1abcd…wxyz".
 fn short_npub(pk: &boris_nostr::PublicKey) -> String {
     let n = boris_nostr::npub_of(pk);
@@ -5820,5 +5866,20 @@ fn write_snapshot(window: &NSWindow, path: &str) {
     };
     if let Some(data) = data {
         let _ = std::fs::write(path, data.to_vec());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_nip05;
+
+    #[test]
+    fn tells_nip05_from_links() {
+        for yes in ["name@example.com", "_@dergigi.com", "ak@rejecttheframe.xyz"] {
+            assert!(looks_like_nip05(yes), "{yes}");
+        }
+        for no in ["https://example.com/@user", "example.com", "mastodon.social/@bob", "a b@example.com", "x@localhost", "@example.com"] {
+            assert!(!looks_like_nip05(no), "{no}");
+        }
     }
 }
