@@ -611,7 +611,11 @@ impl Session {
     /// Outbox model: an author's write relays, to ask (as temporary relays)
     /// for their events.
     async fn author_write_relays(&self, author: PublicKey) -> Vec<String> {
-        self.relay_list_of(author).await.into_iter().filter(|(_, m)| m.as_deref() != Some("read")).map(|(u, _)| u).take(4).collect()
+        self.author_write_relays_up_to(author, 4).await
+    }
+
+    async fn author_write_relays_up_to(&self, author: PublicKey, n: usize) -> Vec<String> {
+        self.relay_list_of(author).await.into_iter().filter(|(_, m)| m.as_deref() != Some("read")).map(|(u, _)| u).take(n).collect()
     }
 
     /// Brings the pool in line with the relay settings: adds, removes and
@@ -719,10 +723,26 @@ impl Session {
         for filter in archive_filters(self.pubkey, &items) {
             let _ = self.fetch_from(filter, &relays).await;
         }
+        // The notes and articles they saved are usually on *their* relays
+        // (often none of yours), spread across several: ask all of them, so
+        // titles and contents are in the store before anyone opens one.
+        let all = self.author_write_relays_up_to(self.pubkey, 8).await;
+        let (ids, coords) = unresolved(&items);
+        let notes = async {
+            if !ids.is_empty() {
+                let _ = self.fetch_only(Filter::new().ids(ids), &all).await;
+            }
+        };
+        let articles = async {
+            if !coords.is_empty() {
+                let (authors, ds) = split_coords(&coords);
+                let _ = self.fetch_only(Filter::new().kind(Kind::LongFormTextNote).authors(authors).identifiers(ds), &all).await;
+            }
+        };
+        tokio::join!(notes, articles);
         let mut list = self.reading_list_local().await;
-        // Notes they saved are likely on their relays (not necessarily yours):
-        // that's where titles and contents are looked for when there's no hint.
-        if let Some(theirs) = relays.first() {
+        // Opening one later looks on their relays too.
+        if let Some(theirs) = all.first() {
             for item in list.iter_mut().filter(|i| i.relay_hint.is_none() && !matches!(i.target, ItemTarget::Web { .. })) {
                 item.relay_hint = Some(theirs.clone());
             }
