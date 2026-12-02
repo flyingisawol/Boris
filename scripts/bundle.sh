@@ -13,15 +13,32 @@
 #      ID, so the Keychain falls back to the binary's hash and re-prompts
 #      after every build.
 #   4. Ad-hoc — each build looks like a new app to the Keychain.
+#
+# `--public` also strips local paths from the binary: Rust records the source
+# path of every crate it compiles (for panic messages), which would otherwise
+# carry this machine's home folder and user name into the release. Public
+# builds use their own target directory so local builds stay incremental.
 set -eu
 cd "$(dirname "$0")/.."
+
+PUBLIC=""
+[ "${1:-}" = "--public" ] && PUBLIC=1
+
+if [ -n "$PUBLIC" ]; then
+  CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$CARGO_HOME_DIR=/cargo --remap-path-prefix=$PWD=/boris --remap-path-prefix=$HOME=/home"
+  export CARGO_TARGET_DIR="$PWD/target/public"
+  BIN="$CARGO_TARGET_DIR/release/boris"
+else
+  BIN=target/release/boris
+fi
 
 cargo build --release -p boris-mac
 
 APP=target/Boris.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/boris "$APP/Contents/MacOS/boris"
+cp "$BIN" "$APP/Contents/MacOS/boris"
 
 ICONSET=target/Boris.iconset
 rm -rf "$ICONSET" && mkdir -p "$ICONSET"
@@ -61,7 +78,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 DEV_ID=""
-if [ "${1:-}" != "--public" ]; then
+if [ -z "$PUBLIC" ]; then
   DEV_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development: / {print $2; exit}')
 fi
 LOCAL_ID=$(security find-identity -p codesigning 2>/dev/null | awk '/"Boris Local Signing"/ {print $2; exit}')
@@ -76,4 +93,15 @@ else
   codesign --force -s - "$APP"
 fi
 codesign --verify --verbose=1 "$APP"
+if [ -n "$PUBLIC" ]; then
+  # Nothing about this machine or its owner may ship: no home-folder paths,
+  # no signing-certificate or old addresses. (A bare user name can't be
+  # checked: it may be an ordinary word inside a library's data.)
+  BAD='/Users/|@pm[.]me|noreply|akeir|andrewkeir|W9V3NCV29V'
+  if grep -rlaE "$BAD" "$APP" >/dev/null; then
+    echo "error: the public build contains local paths or identifying text:" >&2
+    grep -rlaE "$BAD" "$APP" >&2
+    exit 1
+  fi
+fi
 echo "Built $APP"
