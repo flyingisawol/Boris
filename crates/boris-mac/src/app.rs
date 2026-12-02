@@ -5483,6 +5483,8 @@ impl Controller {
             if let Some(scroll) = ui.reader.enclosingScrollView() {
                 scroll.setBackgroundColor(&color);
             }
+            // Around a PDF's pages: the same paper as articles.
+            unsafe { ui.pdf_view.setBackgroundColor(&color) };
         });
         let feed = self.ivars().state.borrow().explore_ui.as_ref().map(|e| e.text.clone());
         if let Some(text) = feed {
