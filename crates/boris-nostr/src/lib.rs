@@ -304,6 +304,45 @@ pub async fn preconnect(data_dir: &Path) -> (Client, Option<nostr_ndb::NdbDataba
     .clone()
 }
 
+/// The reading list's own events (bookmarks, lists, deletions, follows),
+/// without reactions: a heavy reactor's thousands of reactions would
+/// otherwise crowd the lists out of a capped local query.
+fn list_filter(me: PublicKey) -> Filter {
+    Filter::new().author(me).kinds([
+        Kind::from(kind::WEB_BOOKMARK),
+        Kind::from(kind::BOOKMARK_LIST),
+        Kind::from(kind::BOOKMARK_SET),
+        Kind::from(kind::LEGACY_BOOKMARK_SET),
+        Kind::from(kind::DELETION),
+        Kind::ContactList,
+    ])
+}
+
+/// Archive reactions by `me` to these items only (by note id, article
+/// address, or page URL), in at most three filters.
+fn archive_filters(me: PublicKey, items: &[ReadingItem]) -> Vec<Filter> {
+    let (mut ids, mut coords, mut urls) = (Vec::new(), Vec::new(), Vec::new());
+    for item in items {
+        match &item.target {
+            ItemTarget::Event { id } => ids.push(id.clone()),
+            ItemTarget::Article { coordinate } => coords.push(coordinate.clone()),
+            ItemTarget::Web { url } => urls.push(boris_core::events::archive_url_key(url)),
+        }
+    }
+    let base = |k: u16| Filter::new().author(me).kind(Kind::from(k));
+    let mut out = Vec::new();
+    if !ids.is_empty() {
+        out.push(base(kind::REACTION).custom_tags(SingleLetterTag::LOWERCASE_E, ids));
+    }
+    if !coords.is_empty() {
+        out.push(base(kind::REACTION).custom_tags(SingleLetterTag::LOWERCASE_A, coords));
+    }
+    if !urls.is_empty() {
+        out.push(base(kind::WEBSITE_REACTION).custom_tags(SingleLetterTag::LOWERCASE_R, urls));
+    }
+    out
+}
+
 fn reading_list_filter(me: PublicKey) -> Filter {
     Filter::new().author(me).kinds([
         Kind::from(kind::WEB_BOOKMARK),
@@ -675,7 +714,11 @@ impl Session {
     /// own write relays (asked temporarily), then answers from the store.
     pub async fn sync_profile_list(&self) -> Vec<ReadingItem> {
         let relays = self.author_write_relays(self.pubkey).await;
-        let _ = self.fetch_from(reading_list_filter(self.pubkey), &relays).await;
+        let _ = self.fetch_from(list_filter(self.pubkey), &relays).await;
+        let items = self.reading_list_local().await;
+        for filter in archive_filters(self.pubkey, &items) {
+            let _ = self.fetch_from(filter, &relays).await;
+        }
         let mut list = self.reading_list_local().await;
         // Notes they saved are likely on their relays (not necessarily yours):
         // that's where titles and contents are looked for when there's no hint.
@@ -703,7 +746,13 @@ impl Session {
     /// The reading list from the local store (instant), with titles already
     /// known locally filled in.
     pub async fn reading_list_local(&self) -> Vec<ReadingItem> {
-        let mut list = self.build_list(self.local(reading_list_filter(self.pubkey)).await).await;
+        // Lists first, then only the reactions that archive their items.
+        let mut events = self.local(list_filter(self.pubkey)).await;
+        let items = self.build_list(events.clone()).await;
+        for filter in archive_filters(self.pubkey, &items) {
+            events.extend(self.local(filter).await);
+        }
+        let mut list = self.build_list(events).await;
         self.resolve_titles_local(&mut list).await;
         list
     }
@@ -1807,6 +1856,37 @@ mod tests {
         assert_eq!(s.decrypt_private_tags(&content, EDIT_DECRYPT_WAIT).await, Some(items.clone()), "decrypted by the signer");
         assert!(matches!(s.decrypted.lock().unwrap().get(&content), Some(Decrypted::Done(Some(_)))), "answer cached");
         assert_eq!(s.decrypt_private_tags(&content, Duration::ZERO).await, Some(items), "served from cache");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Someone who reacts a lot: more reactions than one local query returns
+    /// (nostrdb caps at 10,000), all newer than their bookmarks. The list and
+    /// its archive state must still come through.
+    #[tokio::test]
+    async fn heavy_reactor_still_has_a_reading_list() {
+        let (s, _relay, dir) = setup().await;
+        let Some(Signer::Local(keys)) = s.signer.clone() else { panic!() };
+        s.save_web_bookmark("https://blog.example/kept", Some("Kept"), None, &[]).await.unwrap();
+        s.save_web_bookmark("https://blog.example/done", Some("Done"), None, &[]).await.unwrap();
+        settle().await;
+        let list = s.reading_list_local().await;
+        let done = list.iter().find(|i| i.title.as_deref() == Some("Done")).unwrap().clone();
+        s.archive_item(&done).await.unwrap();
+        // 10,100 ordinary reactions to other notes, straight into the store.
+        let db = s.client.database();
+        for n in 0..10_100u32 {
+            let ev = EventBuilder::new(Kind::Reaction, "+")
+                .tag(Tag::event(EventId::from_hex(&format!("{n:064x}")).unwrap()))
+                .custom_created_at(Timestamp::from(now() as u64 + 10 + n as u64))
+                .finalize(&keys)
+                .unwrap();
+            db.save_event(&ev).await.unwrap();
+        }
+        settle().await;
+        let list = s.reading_list_local().await;
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert!(list.iter().find(|i| i.title.as_deref() == Some("Done")).unwrap().archived);
+        assert!(!list.iter().find(|i| i.title.as_deref() == Some("Kept")).unwrap().archived);
         let _ = std::fs::remove_dir_all(dir);
     }
 

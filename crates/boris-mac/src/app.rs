@@ -101,8 +101,9 @@ enum Msg {
     DevSelectText(usize, usize),
     /// Someone's profile (see [`Viewing`]): their name, list, highlights.
     ProfileName { gen: u64, name: String },
-    ProfileList { gen: u64, items: Vec<ReadingItem> },
-    ProfileHighlights { gen: u64, list: Vec<Highlight> },
+    /// `done`: relays have answered (an empty list is then really empty).
+    ProfileList { gen: u64, items: Vec<ReadingItem>, done: bool },
+    ProfileHighlights { gen: u64, list: Vec<Highlight>, done: bool },
     /// A typed npub / NIP-05 resolved (or not) to a public key.
     ProfileResolved(Result<boris_nostr::PublicKey, String>),
     /// Development: Edit → Find… then search for this text.
@@ -398,8 +399,9 @@ struct Viewing {
     /// Your reading list, put back when you return to it.
     mine: Vec<ReadingItem>,
     highlights: Vec<Highlight>,
-    /// Their highlights have been fetched from relays.
+    /// Relays have answered for their highlights / their list.
     highlights_synced: bool,
+    list_synced: bool,
 }
 
 /// The Relays window's views.
@@ -1293,7 +1295,7 @@ impl Controller {
                 None => std::mem::take(&mut state.items),
             };
             let name = state.explore.names.get(&hex).cloned().unwrap_or(short);
-            state.viewing = Some(Viewing { pubkey: hex, name, mine, highlights: Vec::new(), highlights_synced: false });
+            state.viewing = Some(Viewing { pubkey: hex, name, mine, highlights: Vec::new(), highlights_synced: false, list_synced: false });
             state.items = Vec::new();
             // Their whole list, not your filter's slice of it.
             state.filter = None;
@@ -1351,16 +1353,25 @@ impl Controller {
 
     /// "Viewing <name>" and a count, in the sidebar's profile bar and status line.
     fn update_profile_bar(&self) {
-        let (name, items, highlights) = {
+        let (name, items, highlights, list_synced, hl_synced) = {
             let state = self.ivars().state.borrow();
             let Some(v) = state.viewing.as_ref() else { return };
-            (v.name.clone(), state.items.len(), v.highlights.len())
+            (v.name.clone(), state.items.len(), v.highlights.len(), v.list_synced, v.highlights_synced)
         };
         self.ui(|ui| {
             ui.profile_label.setStringValue(&ns(&name));
             ui.profile_label.setToolTip(Some(&ns(&format!("Viewing {name}'s public reading list"))));
         });
-        self.set_status(&format!("{name}: {items} saved \u{00B7} {highlights} highlights"));
+        let saved = match (items, list_synced) {
+            (0, false) => "loading list\u{2026}".to_string(),
+            (0, true) => "nothing saved publicly".to_string(),
+            (n, _) => format!("{n} saved"),
+        };
+        let marks = match (highlights, hl_synced) {
+            (0, false) => "loading highlights\u{2026}".to_string(),
+            (n, _) => format!("{n} highlight{}", if n == 1 { "" } else { "s" }),
+        };
+        self.set_status(&format!("{name}: {saved} \u{00B7} {marks}"));
     }
 
     /// Shows the feed in the middle column (the reader steps aside).
@@ -2556,12 +2567,15 @@ impl Controller {
                     self.show_feed_panel();
                 }
             }
-            Msg::ProfileList { gen, items } => {
+            Msg::ProfileList { gen, items, done } => {
                 if self.ivars().state.borrow().profile_gen != gen {
                     return;
                 }
                 {
                     let mut state = self.ivars().state.borrow_mut();
+                    if let Some(v) = state.viewing.as_mut() {
+                        v.list_synced |= done;
+                    }
                     // Titles found earlier for the same items are kept.
                     let known: std::collections::HashMap<String, ReadingItem> =
                         state.items.iter().filter(|i| i.title.is_some()).map(|i| (i.key(), i.clone())).collect();
@@ -2581,12 +2595,12 @@ impl Controller {
                     self.show_feed_panel();
                 }
             }
-            Msg::ProfileHighlights { gen, list } => {
+            Msg::ProfileHighlights { gen, list, done } => {
                 if self.ivars().state.borrow().profile_gen != gen {
                     return;
                 }
                 if let Some(v) = self.ivars().state.borrow_mut().viewing.as_mut() {
-                    v.highlights_synced |= !list.is_empty();
+                    v.highlights_synced |= done;
                     v.highlights = list;
                 }
                 if self.ivars().state.borrow().explore.person {
@@ -5138,12 +5152,12 @@ async fn load_profile(them: Session, gen: u64) {
         async move {
             let local = them.reading_list_local().await;
             if !local.is_empty() {
-                post(Msg::ProfileList { gen, items: local });
+                post(Msg::ProfileList { gen, items: local, done: false });
             }
             let mut list = them.sync_profile_list().await;
-            post(Msg::ProfileList { gen, items: list.clone() });
+            post(Msg::ProfileList { gen, items: list.clone(), done: true });
             them.prefetch(&mut list).await;
-            post(Msg::ProfileList { gen, items: list });
+            post(Msg::ProfileList { gen, items: list, done: true });
         }
     };
     let highlights_task = {
@@ -5151,9 +5165,9 @@ async fn load_profile(them: Session, gen: u64) {
         async move {
             let local = them.highlights_by_author(false).await;
             if !local.is_empty() {
-                post(Msg::ProfileHighlights { gen, list: local });
+                post(Msg::ProfileHighlights { gen, list: local, done: false });
             }
-            post(Msg::ProfileHighlights { gen, list: them.highlights_by_author(true).await });
+            post(Msg::ProfileHighlights { gen, list: them.highlights_by_author(true).await, done: true });
         }
     };
     tokio::join!(name_task, list_task, highlights_task);
