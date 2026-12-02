@@ -313,6 +313,7 @@ struct ReaderBar {
     bar: Retained<NSView>,
     back: Retained<objc2_app_kit::NSButton>,
     save: Retained<objc2_app_kit::NSButton>,
+    tint: Retained<objc2_app_kit::NSBox>,
 }
 
 /// Height of the bar over the reader while viewing someone.
@@ -333,7 +334,7 @@ fn viewing_color() -> Retained<NSColor> {
 }
 
 /// A tinted rounded backdrop filling `parent` (behind its other subviews).
-fn tint_backdrop(mtm: MainThreadMarker, parent: &NSView, alpha: f64, radius: f64, border: bool) {
+fn tint_backdrop(mtm: MainThreadMarker, parent: &NSView, alpha: f64, radius: f64, border: bool) -> Retained<objc2_app_kit::NSBox> {
     let b = objc2_app_kit::NSBox::new(mtm);
     b.setBoxType(objc2_app_kit::NSBoxType::Custom);
     b.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
@@ -344,6 +345,7 @@ fn tint_backdrop(mtm: MainThreadMarker, parent: &NSView, alpha: f64, radius: f64
     b.setFrame(parent.bounds());
     b.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
     parent.addSubview_positioned_relativeTo(&b, objc2_app_kit::NSWindowOrderingMode::Below, None);
+    b
 }
 
 /// The reading list's column of save buttons.
@@ -376,6 +378,9 @@ struct Current {
     pdf: Option<std::rc::Rc<crate::pdf::Pdf>>,
     /// PDF selections of anchored highlights, parallel to `highlights`.
     pdf_selections: Vec<Option<Retained<objc2_pdf_kit::PDFSelection>>>,
+    /// Opened from a highlight in the Explore feed: the reader bar offers a
+    /// way back to it.
+    from_feed: bool,
     /// Find in the PDF: the query, its matches, and which one is current.
     pdf_find: Option<(String, Vec<Retained<objc2_pdf_kit::PDFSelection>>, usize)>,
 }
@@ -429,6 +434,10 @@ struct State {
     profile_gen: u64,
     /// Your own display name (the window subtitle when not viewing someone).
     my_name: Option<String>,
+    /// The next item opened comes from a highlight in the Explore feed.
+    opening_from_feed: bool,
+    /// Items being saved to your list while not viewing anyone (keys).
+    saving_mine: HashSet<String>,
 }
 
 /// Viewing someone else: their public reading list in the sidebar (your
@@ -990,8 +999,18 @@ define_class!(
 
         #[unsafe(method(profileBack:))]
         fn action_profile_back(&self, _sender: Option<&AnyObject>) {
+            let (viewing, from_feed, person) = {
+                let state = self.ivars().state.borrow();
+                (state.viewing.is_some(), state.current.as_ref().is_some_and(|c| c.from_feed), state.explore.person)
+            };
             self.ui(|ui| unsafe { ui.table.deselectAll(None) });
-            self.show_profile_highlights();
+            if viewing && (!from_feed || person) {
+                self.show_profile_highlights();
+            } else if from_feed {
+                // Back to the feed, where you were (it was only hidden).
+                self.ivars().state.borrow_mut().explore.person = false;
+                self.show_feed();
+            }
         }
 
         #[unsafe(method(saveToMyList:))]
@@ -1448,14 +1467,18 @@ impl Controller {
                 if v.in_mine(&key) || !v.saving.insert(key.clone()) {
                     return; // already there, or on its way
                 }
-            } else if state.items.iter().any(|i| i.key() == key) {
+            } else if state.items.iter().any(|i| i.key() == key) || !state.saving_mine.insert(key.clone()) {
                 return;
             }
             session
         };
         if !session.can_sign() {
-            if let Some(v) = self.ivars().state.borrow_mut().viewing.as_mut() {
-                v.saving.remove(&key);
+            {
+                let mut state = self.ivars().state.borrow_mut();
+                if let Some(v) = state.viewing.as_mut() {
+                    v.saving.remove(&key);
+                }
+                state.saving_mine.remove(&key);
             }
             alert(mtm(), "Sign in to save", "This session is read-only. Sign in with your key to save to your list.");
             return;
@@ -1471,24 +1494,35 @@ impl Controller {
 
     /// The bar over the reader while viewing someone: "‹ <name>" and Save.
     fn update_reader_bar(&self) {
-        let (show, name, state_of_save) = {
+        let (show, name, state_of_save, viewing) = {
             let state = self.ivars().state.borrow();
             let v = state.viewing.as_ref();
             let cur = state.current.as_ref();
-            let show = v.is_some() && cur.is_some() && !state.explore.visible;
-            let save = match (v, cur) {
-                (Some(v), Some(c)) if v.in_mine(&c.item.key()) => 2,
-                (Some(v), Some(c)) if v.saving.contains(&c.item.key()) => 1,
-                _ => 0,
+            let from_feed = cur.is_some_and(|c| c.from_feed);
+            let show = (v.is_some() || from_feed) && cur.is_some() && !state.explore.visible;
+            let key = cur.map(|c| c.item.key()).unwrap_or_default();
+            let save = match v {
+                Some(v) if v.in_mine(&key) => 2,
+                Some(v) if v.saving.contains(&key) => 1,
+                Some(_) => 0,
+                // Your own list: in it already, or not.
+                None if state.items.iter().any(|i| i.key() == key) => 2,
+                None if state.saving_mine.contains(&key) => 1,
+                None => 0,
             };
-            (show, v.map(|v| v.name.clone()).unwrap_or_default(), save)
+            let back = match v {
+                Some(v) if !from_feed || state.explore.person => format!("{}'s highlights", v.name),
+                _ => "Explore".to_string(),
+            };
+            (show, back, save, v.is_some())
         };
         let changed = self
             .ui(|ui| {
                 let rb = &ui.reader_bar;
                 let changed = rb.bar.isHidden() == show;
                 rb.bar.setHidden(!show);
-                rb.back.setTitle(&ns(&format!("{name}'s highlights")));
+                rb.back.setTitle(&ns(&name));
+                rb.tint.setHidden(!viewing);
                 let (title, symbol, enabled) = match state_of_save {
                     2 => ("In Your List", "bookmark.fill", false),
                     1 => ("Saving\u{2026}", "bookmark", false),
@@ -1875,6 +1909,11 @@ impl Controller {
             self.set_status("This highlight doesn't say where it's from");
             return;
         };
+        // From the general feed (a profile's feed has its own way back).
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            state.opening_from_feed = state.explore.visible && !state.explore.person;
+        }
         item.relay_hint = hint;
         // Already have the event: no need to fetch it by id.
         self.ivars().state.borrow_mut().focus_link = Some((item.key(), h.event_id.clone(), true));
@@ -1938,7 +1977,7 @@ impl Controller {
             bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin);
             bar.setHidden(true);
             // A green card: you're looking at someone else's list.
-            tint_backdrop(mtm, &bar, 0.18, 8.0, true);
+            let _ = tint_backdrop(mtm, &bar, 0.18, 8.0, true);
             if let Some(eye) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("eye.fill"), Some(&ns("Viewing"))) {
                 let iv = objc2_app_kit::NSImageView::imageViewWithImage(&eye, mtm);
                 iv.setContentTintColor(Some(&viewing_color()));
@@ -2177,7 +2216,7 @@ impl Controller {
                 back.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
             back.setFrame(rect(12.0, 5.0, 220.0, 28.0));
-            back.setToolTip(Some(&ns("Back to their highlights (\u{21E7}\u{2318}B)")));
+            back.setToolTip(Some(&ns("Back (\u{21E7}\u{2318}B)")));
             bar.addSubview(&back);
             let save = unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("Save to My List"), Some(target), Some(sel!(saveToMyList:)), mtm) };
             if let Some(i) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("bookmark"), Some(&ns("Save"))) {
@@ -2189,12 +2228,13 @@ impl Controller {
             save.setFrame(rect(w - 192.0, 5.0, 180.0, 28.0));
             save.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
             bar.addSubview(&save);
-            tint_backdrop(mtm, &bar, 0.12, 0.0, false);
+            // Teal while viewing someone; plain for the Explore feed's back bar.
+            let tint = tint_backdrop(mtm, &bar, 0.12, 0.0, false);
             let line = objc2_app_kit::NSBox::initWithFrame(objc2_app_kit::NSBox::alloc(mtm), rect(0.0, 0.0, w, 1.0));
             line.setBoxType(objc2_app_kit::NSBoxType::Separator);
             line.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
             bar.addSubview(&line);
-            ReaderBar { bar, back, save }
+            ReaderBar { bar, back, save, tint }
         };
 
         // Floating "Highlight" button, shown above a selection in the reader.
@@ -2419,14 +2459,14 @@ impl Controller {
         self.schedule_dev_play();
         self.schedule_dev_jump();
         self.schedule_dev_find();
-        // Development: BORIS_DEV_ACTION=secs,selector: sends a menu action.
-        if let Some((secs, action)) = std::env::var("BORIS_DEV_ACTION").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.to_string(), b.to_string()))) {
-            if let Ok(secs) = secs.parse::<f64>() {
-                spawn(async move {
-                    tokio::time::sleep(Duration::from_secs_f64(secs)).await;
-                    post(Msg::DevAction(action));
-                });
-            }
+        // Development: BORIS_DEV_ACTION=secs,selector[;secs,selector…]: sends menu actions.
+        for step in std::env::var("BORIS_DEV_ACTION").unwrap_or_default().split(';') {
+            let Some((secs, action)) = step.split_once(',') else { continue };
+            let (Ok(secs), action) = (secs.trim().parse::<f64>(), action.trim().to_string()) else { continue };
+            spawn(async move {
+                tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                post(Msg::DevAction(action));
+            });
         }
         // Development: BORIS_DEV_VIEW_PROFILE=secs,npub opens a profile.
         if let Some((secs, who)) = std::env::var("BORIS_DEV_VIEW_PROFILE").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.to_string(), b.to_string()))) {
@@ -2871,6 +2911,7 @@ impl Controller {
                     if let Some(v) = state.viewing.as_mut() {
                         v.saving.remove(&key);
                     }
+                    state.saving_mine.remove(&key);
                     if let Ok(item) = &result {
                         // Into your list: set aside while viewing, or the list itself.
                         let state = &mut *state;
@@ -3427,6 +3468,8 @@ impl Controller {
 
     /// Opens any item — a reading-list row, or a transient one from a link.
     fn open_entry(&self, item: ReadingItem) {
+        // Consumed by every open, so it never outlives the one it was set for.
+        let from_feed = std::mem::take(&mut self.ivars().state.borrow_mut().opening_from_feed);
         self.hide_feed();
         if self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.item.key() == item.key()) {
             return;
@@ -3436,7 +3479,7 @@ impl Controller {
         let (item, gen, session, library) = {
             let mut state = self.ivars().state.borrow_mut();
             state.gen += 1;
-            state.current = Some(Current { item: item.clone(), doc: None, rendered: None, highlights: None, anchors: vec![], highlight_target: None, source_author: None, focused: None, focus_strength: 0.0, fade_token: 0, audio_cards: vec![], pinned: vec![], pdf: None, pdf_selections: vec![], pdf_find: None });
+            state.current = Some(Current { item: item.clone(), doc: None, rendered: None, highlights: None, anchors: vec![], highlight_target: None, source_author: None, focused: None, focus_strength: 0.0, fade_token: 0, audio_cards: vec![], pinned: vec![], pdf: None, pdf_selections: vec![], pdf_find: None, from_feed });
             (item, state.gen, state.session.clone(), state.library.clone())
         };
         self.update_reader_bar();
@@ -5522,7 +5565,7 @@ fn build_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     file.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &file, "View Profile\u{2026}", Some(sel!(viewProfile:)), "p", shift_cmd);
     add_item(mtm, &file, "Back to My List", Some(sel!(backToMyList:)), "m", shift_cmd);
-    add_item(mtm, &file, "Back to Their Highlights", Some(sel!(profileBack:)), "b", shift_cmd);
+    add_item(mtm, &file, "Back", Some(sel!(profileBack:)), "b", shift_cmd);
     add_item(mtm, &file, "Save to My List", Some(sel!(saveToMyList:)), "s", cmd);
     file.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &file, "Archive", Some(sel!(archiveSelected:)), "a", NSEventModifierFlags::Command | NSEventModifierFlags::Control);
