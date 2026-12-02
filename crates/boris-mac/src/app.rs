@@ -116,6 +116,8 @@ enum Msg {
     DevAction(String),
     /// Development: type into the save field and press Return.
     DevField(String),
+    /// Development: scroll the open PDF a little.
+    DevPdfScroll,
     /// Development: click highlight `i` in the highlights column.
     DevFocusHighlight(usize),
     /// Development: press play on audio player `i`.
@@ -2610,6 +2612,16 @@ impl Controller {
                 post(Msg::DevAction(action));
             });
         }
+        // Development: BORIS_DEV_PDF_SCROLL=secs scrolls an open PDF steadily for a few seconds.
+        if let Some(secs) = std::env::var("BORIS_DEV_PDF_SCROLL").ok().and_then(|v| v.parse::<f64>().ok()) {
+            spawn(async move {
+                tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                for _ in 0..120 {
+                    post(Msg::DevPdfScroll);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            });
+        }
         // Development: BORIS_DEV_FIELD=secs,text types into the save field and presses Return.
         if let Some((secs, text)) = std::env::var("BORIS_DEV_FIELD").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.to_string(), b.to_string()))) {
             if let Ok(secs) = secs.parse::<f64>() {
@@ -3130,6 +3142,18 @@ impl Controller {
             Msg::DevFocusHighlight(i) => self.reveal_highlight(i),
             Msg::DevPlayAudio(i) => self.toggle_audio(i),
             Msg::DevJump(id) => self.jump_to_anchor(&id),
+            Msg::DevPdfScroll => {
+                self.ui(|ui| unsafe {
+                    if let Some(clip) = ui.pdf_view.documentView().and_then(|d| d.enclosingScrollView()).map(|s| s.contentView()) {
+                        let mut o = clip.bounds().origin;
+                        o.y += if clip.isFlipped() { 6.0 } else { -6.0 };
+                        clip.scrollToPoint(o);
+                        if let Some(sv) = clip.enclosingScrollView() {
+                            sv.reflectScrolledClipView(&clip);
+                        }
+                    }
+                });
+            }
             Msg::DevField(text) => {
                 self.ui(|ui| ui.field.setStringValue(&ns(&text)));
                 self.save_link();
@@ -5492,7 +5516,7 @@ impl Controller {
             }
             // Around a PDF's pages: the same paper as articles; the pages
             // themselves are tinted to it.
-            unsafe { ui.pdf_view.setBackgroundColor(&color) };
+            unsafe { ui.pdf_view.setBackgroundColor(&crate::paper::flat(is_dark(mtm()))) };
             crate::pagetint::PageTints::install(&ui.page_tints, &ui.pdf_view, is_dark(mtm()));
         });
         // Highlight colours on a PDF depend on the tint.

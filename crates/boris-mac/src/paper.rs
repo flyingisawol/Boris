@@ -38,6 +38,14 @@ pub fn background(dark: bool) -> Retained<NSColor> {
     })
 }
 
+/// The paper's colour without its grain. For PDFs: their pages are tinted
+/// flat, so the gaps between pages must be flat too, or a grainy band slides
+/// past between pages as you scroll.
+pub fn flat(dark: bool) -> Retained<NSColor> {
+    let [r, g, b] = (if dark { DARK_BASE } else { LIGHT_BASE }).map(|v| v as f64 / 255.0);
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0)
+}
+
 fn make(base: [u8; 3]) -> Retained<NSColor> {
     let bmp = grain_bmp(base);
     let data = NSData::with_bytes(&bmp);
