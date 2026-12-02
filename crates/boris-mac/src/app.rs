@@ -104,6 +104,8 @@ enum Msg {
     /// `done`: relays have answered (an empty list is then really empty).
     ProfileList { gen: u64, items: Vec<ReadingItem>, done: bool },
     ProfileHighlights { gen: u64, list: Vec<Highlight>, done: bool },
+    /// Saving someone's item to your list finished (`key`: the item's key).
+    SavedToMine { key: String, result: Result<ReadingItem, String> },
     /// A typed npub / NIP-05 resolved (or not) to a public key.
     ProfileResolved(Result<boris_nostr::PublicKey, String>),
     /// Development: Edit → Find… then search for this text.
@@ -284,6 +286,10 @@ struct Ui {
     /// their highlights, back to your list.
     profile_bar: Retained<NSView>,
     profile_label: Retained<NSTextField>,
+    /// Bookmark buttons at the end of each row (only while viewing someone).
+    save_column: Retained<NSTableColumn>,
+    /// Over the reader while viewing someone: back to them, and save.
+    reader_bar: ReaderBar,
     status: Retained<NSTextField>,
     reader: Retained<NSTextView>,
     /// Shows a PDF's pages, in place of `reader`.
@@ -303,12 +309,25 @@ struct Ui {
 }
 
 #[derive(Clone)]
+struct ReaderBar {
+    bar: Retained<NSView>,
+    back: Retained<objc2_app_kit::NSButton>,
+    save: Retained<objc2_app_kit::NSButton>,
+}
+
+/// Height of the bar over the reader while viewing someone.
+const READER_BAR_HEIGHT: f64 = 38.0;
+
+#[derive(Clone)]
 struct PdfFindBar {
     bar: Retained<NSView>,
     field: Retained<objc2_app_kit::NSSearchField>,
     count: Retained<NSTextField>,
     nav: Retained<objc2_app_kit::NSSegmentedControl>,
 }
+
+/// The reading list's column of save buttons.
+const SAVE_COLUMN: &str = "save";
 
 /// Height of the PDF find bar.
 const FIND_BAR_HEIGHT: f64 = 34.0;
@@ -402,6 +421,15 @@ struct Viewing {
     /// Relays have answered for their highlights / their list.
     highlights_synced: bool,
     list_synced: bool,
+    /// Items being saved to your list (keys).
+    saving: HashSet<String>,
+}
+
+impl Viewing {
+    /// Whether an item is in your own list already.
+    fn in_mine(&self, key: &str) -> bool {
+        self.mine.iter().any(|i| i.key() == key)
+    }
 }
 
 /// The Relays window's views.
@@ -494,10 +522,33 @@ define_class!(
             self.ivars().state.borrow().view.len() as NSInteger
         }
 
+        /// A row's save button was clicked.
+        #[unsafe(method(tableView:setObjectValue:forTableColumn:row:))]
+        fn set_object_value(&self, table: &NSTableView, _value: Option<&AnyObject>, col: Option<&NSTableColumn>, row: NSInteger) {
+            if !col.is_some_and(|c| c.identifier().to_string() == SAVE_COLUMN) {
+                return;
+            }
+            let item = self.ivars().state.borrow().at(row as usize).cloned();
+            if let Some(item) = item {
+                self.save_to_my_list(item);
+            }
+            // The button shows what's true (saving/saved), not the click's toggle.
+            table.reloadData();
+        }
+
         #[unsafe(method(tableView:objectValueForTableColumn:row:))]
         fn object_value(&self, table: &NSTableView, col: Option<&NSTableColumn>, row: NSInteger) -> *mut AnyObject {
-            let _ = (table, col);
+            let _ = table;
             let state = self.ivars().state.borrow();
+            if col.is_some_and(|c| c.identifier().to_string() == SAVE_COLUMN) {
+                // On (filled bookmark) when it's in your list already.
+                let on = match (state.at(row as usize), state.viewing.as_ref()) {
+                    (Some(item), Some(v)) => v.in_mine(&item.key()),
+                    _ => false,
+                };
+                let n: Retained<AnyObject> = Retained::into_super(Retained::into_super(Retained::into_super(objc2_foundation::NSNumber::new_bool(on))));
+                return Retained::autorelease_return(n);
+            }
             match state.at(row as usize) {
                 Some(item) => {
                     let s: Retained<AnyObject> = Retained::into_super(Retained::into_super(Retained::into_super(row_string(item))));
@@ -510,6 +561,13 @@ define_class!(
     }
 
     unsafe impl NSTableViewDelegate for Controller {
+        /// Clicking a row's save button saves it without opening it.
+        #[unsafe(method(tableView:shouldSelectRow:))]
+        fn should_select_row(&self, table: &NSTableView, _row: NSInteger) -> objc2::runtime::Bool {
+            let save_col = table.columnWithIdentifier(&ns(SAVE_COLUMN));
+            objc2::runtime::Bool::new(!(save_col >= 0 && table.clickedColumn() == save_col))
+        }
+
         #[unsafe(method(tableViewSelectionDidChange:))]
         fn selection_did_change(&self, n: &NSNotification) {
             let _ = n;
@@ -908,6 +966,20 @@ define_class!(
             self.show_profile_highlights();
         }
 
+        #[unsafe(method(profileBack:))]
+        fn action_profile_back(&self, _sender: Option<&AnyObject>) {
+            self.ui(|ui| unsafe { ui.table.deselectAll(None) });
+            self.show_profile_highlights();
+        }
+
+        #[unsafe(method(saveToMyList:))]
+        fn action_save_to_my_list(&self, _sender: Option<&AnyObject>) {
+            let item = self.ivars().state.borrow().current.as_ref().map(|c| c.item.clone());
+            if let Some(item) = item {
+                self.save_to_my_list(item);
+            }
+        }
+
         #[unsafe(method(pdfFind:))]
         fn action_pdf_find(&self, _sender: Option<&AnyObject>) {
             self.pdf_find_search();
@@ -1295,7 +1367,7 @@ impl Controller {
                 None => std::mem::take(&mut state.items),
             };
             let name = state.explore.names.get(&hex).cloned().unwrap_or(short);
-            state.viewing = Some(Viewing { pubkey: hex, name, mine, highlights: Vec::new(), highlights_synced: false, list_synced: false });
+            state.viewing = Some(Viewing { pubkey: hex, name, mine, highlights: Vec::new(), highlights_synced: false, list_synced: false, saving: HashSet::new() });
             state.items = Vec::new();
             // Their whole list, not your filter's slice of it.
             state.filter = None;
@@ -1312,6 +1384,7 @@ impl Controller {
                 ui.sidebar_item.setCollapsed(false);
             }
         });
+        self.set_save_column(true);
         self.update_profile_bar();
         self.show_profile_highlights();
         spawn(load_profile(session.view_of(pk), gen));
@@ -1333,10 +1406,92 @@ impl Controller {
             ui.profile_bar.setHidden(true);
             ui.field.setHidden(false);
         });
+        self.set_save_column(false);
+        self.update_reader_bar();
         self.set_status(&format!("{n} to read"));
         if was_person_feed {
             self.show_feed();
         }
+    }
+
+    /// Saves an item (someone else's) to your reading list; you stay where you are.
+    fn save_to_my_list(&self, item: ReadingItem) {
+        let key = item.key();
+        let session = {
+            let mut state = self.ivars().state.borrow_mut();
+            let Some(session) = state.session.clone() else { return };
+            if let Some(v) = state.viewing.as_mut() {
+                if v.in_mine(&key) || !v.saving.insert(key.clone()) {
+                    return; // already there, or on its way
+                }
+            } else if state.items.iter().any(|i| i.key() == key) {
+                return;
+            }
+            session
+        };
+        if !session.can_sign() {
+            if let Some(v) = self.ivars().state.borrow_mut().viewing.as_mut() {
+                v.saving.remove(&key);
+            }
+            alert(mtm(), "Sign in to save", "This session is read-only. Sign in with your key to save to your list.");
+            return;
+        }
+        self.update_reader_bar();
+        self.ui(|ui| ui.table.reloadData());
+        self.set_status("Saving to your reading list\u{2026}");
+        spawn(async move {
+            let result = session.save_item(&item).await.map_err(|e| e.to_string());
+            post(Msg::SavedToMine { key, result });
+        });
+    }
+
+    /// The bar over the reader while viewing someone: "‹ <name>" and Save.
+    fn update_reader_bar(&self) {
+        let (show, name, state_of_save) = {
+            let state = self.ivars().state.borrow();
+            let v = state.viewing.as_ref();
+            let cur = state.current.as_ref();
+            let show = v.is_some() && cur.is_some() && !state.explore.visible;
+            let save = match (v, cur) {
+                (Some(v), Some(c)) if v.in_mine(&c.item.key()) => 2,
+                (Some(v), Some(c)) if v.saving.contains(&c.item.key()) => 1,
+                _ => 0,
+            };
+            (show, v.map(|v| v.name.clone()).unwrap_or_default(), save)
+        };
+        let changed = self
+            .ui(|ui| {
+                let rb = &ui.reader_bar;
+                let changed = rb.bar.isHidden() == show;
+                rb.bar.setHidden(!show);
+                rb.back.setTitle(&ns(&format!("{name}'s highlights")));
+                let (title, symbol, enabled) = match state_of_save {
+                    2 => ("In Your List", "bookmark.fill", false),
+                    1 => ("Saving\u{2026}", "bookmark", false),
+                    _ => ("Save to My List", "bookmark", true),
+                };
+                rb.save.setTitle(&ns(title));
+                rb.save.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), Some(&ns(title))).as_deref());
+                rb.save.setEnabled(enabled);
+                changed
+            })
+            .unwrap_or(false);
+        if changed {
+            self.layout_middle();
+        }
+    }
+
+    /// Shows the save-button column (viewing someone) or hides it.
+    fn set_save_column(&self, visible: bool) {
+        self.ui(|ui| {
+            if ui.save_column.isHidden() == !visible {
+                return;
+            }
+            ui.save_column.setHidden(!visible);
+            // Fit the columns to the sidebar again: the title column gives way.
+            ui.table.sizeToFit();
+            ui.table.reloadData();
+        });
     }
 
     /// Their highlights, in the feed's place (`load_profile` fetches them).
@@ -1384,6 +1539,7 @@ impl Controller {
             state.current = None;
             state.gen += 1;
         }
+        self.update_reader_bar();
         if let Some(e) = self.explore_ui() {
             e.reader_scroll.setHidden(true);
             e.feed.setHidden(false);
@@ -1819,6 +1975,30 @@ impl Controller {
         cell.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
         unsafe { column.setDataCell(&cell) };
         table.addTableColumn(&column);
+        // Save buttons: a bookmark that fills in once the item is in your list.
+        let save_column = {
+            let col = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &ns(SAVE_COLUMN));
+            col.setWidth(30.0);
+            col.setMinWidth(30.0);
+            col.setMaxWidth(30.0);
+            let cell = objc2_app_kit::NSButtonCell::new(mtm);
+            cell.setButtonType(objc2_app_kit::NSButtonType::Toggle);
+            cell.setBordered(false);
+            cell.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageOnly);
+            cell.setTitle(Some(&ns("")));
+            let symbol = |name: &str, label: &str| NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), Some(&ns(label)));
+            if let Some(i) = symbol("bookmark", "Save to My List") {
+                cell.setImage(Some(&i));
+            }
+            if let Some(i) = symbol("bookmark.fill", "In your list") {
+                cell.setAlternateImage(Some(&i));
+            }
+            unsafe { col.setDataCell(&cell) };
+            col.setHidden(true);
+            col.setHeaderToolTip(Some(&ns("Save to My List")));
+            table.addTableColumn(&col);
+            col
+        };
         table.setHeaderView(None);
         table.setRowHeight(44.0);
         table.setStyle(NSTableViewStyle::SourceList);
@@ -1950,6 +2130,37 @@ impl Controller {
             PdfFindBar { bar, field, count, nav }
         };
 
+        let reader_bar = {
+            let target: &AnyObject = self;
+            let w = 640.0;
+            let bar = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 720.0 - READER_BAR_HEIGHT, w, READER_BAR_HEIGHT));
+            bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin);
+            bar.setHidden(true);
+            let back = unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("Back"), Some(target), Some(sel!(profileBack:)), mtm) };
+            if let Some(i) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("chevron.left"), Some(&ns("Back"))) {
+                back.setImage(Some(&i));
+                back.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            }
+            back.setFrame(rect(12.0, 5.0, 220.0, 28.0));
+            back.setToolTip(Some(&ns("Back to their highlights (\u{21E7}\u{2318}B)")));
+            bar.addSubview(&back);
+            let save = unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("Save to My List"), Some(target), Some(sel!(saveToMyList:)), mtm) };
+            if let Some(i) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("bookmark"), Some(&ns("Save"))) {
+                save.setImage(Some(&i));
+                save.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            }
+            save.setBezelColor(Some(&render::mine_color()));
+            save.setKeyEquivalent(&ns(""));
+            save.setFrame(rect(w - 192.0, 5.0, 180.0, 28.0));
+            save.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+            bar.addSubview(&save);
+            let line = objc2_app_kit::NSBox::initWithFrame(objc2_app_kit::NSBox::alloc(mtm), rect(0.0, 0.0, w, 1.0));
+            line.setBoxType(objc2_app_kit::NSBoxType::Separator);
+            line.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+            bar.addSubview(&line);
+            ReaderBar { bar, back, save }
+        };
+
         // Floating "Highlight" button, shown above a selection in the reader.
         let highlight_button = {
             // Drawn as our own pill (a filled box) rather than a tinted system
@@ -2028,6 +2239,8 @@ impl Controller {
         let b = middle.bounds();
         pdf_find.bar.setFrame(rect(0.0, b.size.height - FIND_BAR_HEIGHT, b.size.width, FIND_BAR_HEIGHT));
         middle.addSubview(&pdf_find.bar);
+        reader_bar.bar.setFrame(rect(0.0, b.size.height - READER_BAR_HEIGHT, b.size.width, READER_BAR_HEIGHT));
+        middle.addSubview(&reader_bar.bar);
         let reader_item = NSSplitViewItem::splitViewItemWithViewController(&view_controller(mtm, &middle));
         reader_item.setMinimumThickness(420.0);
         let panel_item = NSSplitViewItem::inspectorWithViewController(&view_controller(mtm, &panel_scroll));
@@ -2117,7 +2330,7 @@ impl Controller {
         window.makeKeyAndOrderFront(None);
         app.activate();
 
-        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, profile_bar, profile_label, status, reader, pdf_view, pdf_find, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
+        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, profile_bar, profile_label, save_column, reader_bar, status, reader, pdf_view, pdf_find, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
         // The toolbar asks its delegate for items now, so attach it once
         // the views (including the theme item) are in place.
         window.setToolbar(Some(&toolbar));
@@ -2609,6 +2822,41 @@ impl Controller {
                 }
                 self.update_profile_bar();
             }
+            Msg::SavedToMine { key, result } => {
+                let name = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if let Some(v) = state.viewing.as_mut() {
+                        v.saving.remove(&key);
+                    }
+                    if let Ok(item) = &result {
+                        // Into your list: set aside while viewing, or the list itself.
+                        let state = &mut *state;
+                        let mine = match state.viewing.as_mut() {
+                            Some(v) => &mut v.mine,
+                            None => &mut state.items,
+                        };
+                        if !mine.iter().any(|i| i.key() == key) {
+                            mine.insert(0, item.clone());
+                        }
+                        if state.viewing.is_none() {
+                            state.rebuild_view();
+                        }
+                    }
+                    state.viewing.as_ref().map(|v| v.name.clone())
+                };
+                self.ui(|ui| ui.table.reloadData());
+                self.update_reader_bar();
+                match result {
+                    Ok(_) => self.set_status(&match name {
+                        Some(n) => format!("Saved to your reading list \u{00B7} still viewing {n}"),
+                        None => "Saved to your reading list".into(),
+                    }),
+                    Err(e) => {
+                        self.set_status("Not saved");
+                        alert(mtm(), "Couldn't save it to your list", &e);
+                    }
+                }
+            }
             Msg::ProfileResolved(Ok(pk)) => self.view_profile(pk),
             Msg::ProfileResolved(Err(e)) => {
                 self.set_status("Profile not found");
@@ -2840,7 +3088,8 @@ impl Controller {
             None => {
                 self.ui(|ui| unsafe { ui.table.deselectAll(None) });
                 self.open_entry(item);
-                self.set_status("Not in your reading list");
+                let whose = self.ivars().state.borrow().viewing.as_ref().map(|v| format!("Not in {}'s list", v.name));
+                self.set_status(&whose.unwrap_or_else(|| "Not in your reading list".into()));
             }
         };
     }
@@ -3147,6 +3396,7 @@ impl Controller {
             state.current = Some(Current { item: item.clone(), doc: None, rendered: None, highlights: None, anchors: vec![], highlight_target: None, source_author: None, focused: None, focus_strength: 0.0, fade_token: 0, audio_cards: vec![], pinned: vec![], pdf: None, pdf_selections: vec![], pdf_find: None });
             (item, state.gen, state.session.clone(), state.library.clone())
         };
+        self.update_reader_bar();
         let (Some(session), Some(library)) = (session, library) else {
             self.show_message(&item.display_title(), "Connecting…");
             return;
@@ -3677,15 +3927,33 @@ impl Controller {
         let _: () = unsafe { msg_send![&*text, performTextFinderAction: &*item] };
     }
 
-    fn open_pdf_find(&self) {
+    /// Lays out the middle column: the reader bar (viewing someone) and the
+    /// PDF find bar stack at the top; the reader or PDF fills the rest.
+    fn layout_middle(&self) {
         self.ui(|ui| {
-            if ui.pdf_find.bar.isHidden() {
-                ui.pdf_find.bar.setHidden(false);
-                if let Some(middle) = unsafe { ui.pdf_view.superview() } {
-                    let b = middle.bounds();
-                    ui.pdf_view.setFrame(rect(0.0, 0.0, b.size.width, b.size.height - FIND_BAR_HEIGHT));
-                }
+            let Some(middle) = (unsafe { ui.pdf_view.superview() }) else { return };
+            let b = middle.bounds();
+            let mut top = b.size.height;
+            if !ui.reader_bar.bar.isHidden() {
+                top -= READER_BAR_HEIGHT;
+                ui.reader_bar.bar.setFrame(rect(0.0, top, b.size.width, READER_BAR_HEIGHT));
             }
+            if !ui.pdf_find.bar.isHidden() {
+                top -= FIND_BAR_HEIGHT;
+                ui.pdf_find.bar.setFrame(rect(0.0, top, b.size.width, FIND_BAR_HEIGHT));
+            }
+            let content = rect(0.0, 0.0, b.size.width, top.max(0.0));
+            ui.pdf_view.setFrame(content);
+            if let Some(scroll) = ui.reader.enclosingScrollView() {
+                scroll.setFrame(content);
+            }
+        });
+    }
+
+    fn open_pdf_find(&self) {
+        self.ui(|ui| ui.pdf_find.bar.setHidden(false));
+        self.layout_middle();
+        self.ui(|ui| {
             ui.window.makeFirstResponder(Some(&ui.pdf_find.field));
             if let Some(editor) = ui.pdf_find.field.currentEditor() {
                 unsafe { editor.selectAll(None) };
@@ -3699,12 +3967,10 @@ impl Controller {
         self.ui(|ui| {
             if !ui.pdf_find.bar.isHidden() {
                 ui.pdf_find.bar.setHidden(true);
-                if let Some(middle) = unsafe { ui.pdf_view.superview() } {
-                    ui.pdf_view.setFrame(middle.bounds());
-                }
                 ui.window.makeFirstResponder(Some(&ui.pdf_view));
             }
         });
+        self.layout_middle();
         if had {
             self.apply_pdf_highlights(false);
         }
@@ -5213,6 +5479,8 @@ fn build_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     file.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &file, "View Profile\u{2026}", Some(sel!(viewProfile:)), "p", shift_cmd);
     add_item(mtm, &file, "Back to My List", Some(sel!(backToMyList:)), "m", shift_cmd);
+    add_item(mtm, &file, "Back to Their Highlights", Some(sel!(profileBack:)), "b", shift_cmd);
+    add_item(mtm, &file, "Save to My List", Some(sel!(saveToMyList:)), "s", cmd);
     file.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &file, "Archive", Some(sel!(archiveSelected:)), "a", NSEventModifierFlags::Command | NSEventModifierFlags::Control);
     add_item(mtm, &file, "Delete", Some(sel!(deleteBookmark:)), "\u{8}", cmd);

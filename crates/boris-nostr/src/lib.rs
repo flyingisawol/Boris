@@ -1411,6 +1411,44 @@ impl Session {
     // -----------------------------------------------------------------------
 
     /// The newest version of each of the user's bookmark lists (from the store).
+    /// Saves someone else's item to your reading list: a web page as a web
+    /// bookmark, a note or article as an entry in your bookmark list (kind
+    /// 10003, created if you have none). Already there: nothing changes.
+    /// Returns the item as it now is in your list.
+    pub async fn save_item(&self, item: &ReadingItem) -> Result<ReadingItem, SessionError> {
+        let saved = |item: &ReadingItem| ReadingItem { saved_at: now(), archived: false, archive_reactions: vec![], web_bookmark: None, ..item.clone() };
+        let entry = match &item.target {
+            ItemTarget::Web { url } => {
+                let b = self.save_web_bookmark(url, item.title.as_deref(), item.description.as_deref(), &item.tags).await?;
+                return Ok(ReadingItem { saved_at: b.created_at, web_bookmark: Some(b), ..saved(item) });
+            }
+            ItemTarget::Event { id } => vec!["e".to_string(), id.clone()],
+            ItemTarget::Article { coordinate } => vec!["a".to_string(), coordinate.clone()],
+        };
+        let mut entry = entry;
+        if let Some(hint) = &item.relay_hint {
+            entry.push(hint.clone());
+        }
+        // The freshest copy of the list first: republishing a stale one
+        // would drop items saved elsewhere meanwhile.
+        let _ = self.fetch(Filter::new().author(self.pubkey).kind(Kind::from(kind::BOOKMARK_LIST))).await;
+        let list = self.my_lists().await.into_iter().find(|l| l.kind == kind::BOOKMARK_LIST);
+        match list {
+            Some(list) => {
+                let (_, present) = boris_core::events::tags_without(&list.tags, &item.target);
+                if present.is_empty() {
+                    let mut tags = list.tags.clone();
+                    tags.push(entry);
+                    self.republish_list(&list, tags, None).await?;
+                }
+            }
+            None => {
+                self.publish(EventTemplate { kind: kind::BOOKMARK_LIST, created_at: now(), tags: vec![entry], content: String::new() }).await?;
+            }
+        }
+        Ok(saved(item))
+    }
+
     async fn my_lists(&self) -> Vec<RawEvent> {
         let filter = Filter::new()
             .author(self.pubkey)
@@ -1876,6 +1914,35 @@ mod tests {
         assert_eq!(s.decrypt_private_tags(&content, EDIT_DECRYPT_WAIT).await, Some(items.clone()), "decrypted by the signer");
         assert!(matches!(s.decrypted.lock().unwrap().get(&content), Some(Decrypted::Done(Some(_)))), "answer cached");
         assert_eq!(s.decrypt_private_tags(&content, Duration::ZERO).await, Some(items), "served from cache");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Saving someone else's note and article to your list: a new bookmark
+    /// list at first, then added to it (keeping what's there, and the
+    /// private part), never twice.
+    #[tokio::test]
+    async fn save_item_adds_to_your_bookmark_list() {
+        let (s, _relay, dir) = setup().await;
+        let note = ReadingItem { relay_hint: Some("wss://their.relay".into()), ..item(ItemTarget::Event { id: "cc".repeat(32) }) };
+        s.save_item(&note).await.unwrap();
+        settle().await;
+        let list = latest_list(&s).await;
+        assert!(list.tags.iter().any(|t| t == &vec!["e".to_string(), "cc".repeat(32), "wss://their.relay".to_string()]), "{:?}", list.tags);
+
+        // A private entry is kept when another item is added.
+        let private = s.encrypt_private_tags(&[vec!["e".into(), "bb".repeat(32)]], false).await.unwrap();
+        s.publish(EventTemplate { kind: kind::BOOKMARK_LIST, created_at: now() + 1, tags: list.tags.clone(), content: private }).await.unwrap();
+        settle().await;
+        let coordinate = format!("30023:{}:essay", "dd".repeat(32));
+        let article = item(ItemTarget::Article { coordinate: coordinate.clone() });
+        s.save_item(&article).await.unwrap();
+        s.save_item(&article).await.unwrap(); // twice: still once
+        settle().await;
+        let list = latest_list(&s).await;
+        assert_eq!(list.tags.iter().filter(|t| t.first().map(String::as_str) == Some("a")).count(), 1, "{:?}", list.tags);
+        assert!(has(&list.tags, "e", &"cc".repeat(32)));
+        assert!(has(&s.decrypt_private_tags(&list.content, EDIT_DECRYPT_WAIT).await.unwrap(), "e", &"bb".repeat(32)), "private part kept");
+        assert_eq!(s.reading_list_local().await.len(), 3);
         let _ = std::fs::remove_dir_all(dir);
     }
 
