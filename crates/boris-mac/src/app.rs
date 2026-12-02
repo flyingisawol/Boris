@@ -653,6 +653,13 @@ define_class!(
                 item.setTitle(&ns(if archived == Some(true) { "Move Back to Reading List" } else { "Archive" }));
             }
             let viewing = self.ivars().state.borrow().viewing.is_some();
+            // Save: only on someone else's list; ticked off once it's in yours.
+            if let Some(item) = menu.itemWithTag(5) {
+                let saved = self.context_item().zip(self.ivars().state.borrow().viewing.as_ref().map(|v| v.mine.iter().map(|i| i.key()).collect::<HashSet<_>>())).is_some_and(|(i, mine)| mine.contains(&i.key()));
+                item.setHidden(!viewing);
+                item.setTitle(&ns(if saved { "In Your List" } else { "Save to My List" }));
+                item.setEnabled(viewing && !saved && archived.is_some());
+            }
             for tag in 1..=4 {
                 if let Some(item) = menu.itemWithTag(tag) {
                     // Someone else's list is read-only.
@@ -714,6 +721,14 @@ define_class!(
                 menu.insertItem_atIndex(&item("Highlight with Comment\u{2026}", sel!(highlightWithComment:)), 1);
                 menu.insertItem_atIndex(&NSMenuItem::separatorItem(mtm), 2);
             }
+            // The open item isn't in your list (someone else's, or from Explore): offer to save it.
+            if is_reader && self.current_not_in_my_list() {
+                let mtm = mtm();
+                let save = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &ns("Save to My List"), Some(sel!(saveToMyList:)), &ns("")) };
+                unsafe { save.setTarget(Some(self)) };
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                menu.addItem(&save);
+            }
             menu as *const NSMenu as *mut NSMenu
         }
 
@@ -727,6 +742,19 @@ define_class!(
             };
             if let Some(i) = s.strip_prefix("boris-feed:").and_then(|n| n.parse::<usize>().ok()) {
                 self.open_feed_highlight(i);
+                return objc2::runtime::Bool::YES;
+            }
+            if let Some(i) = s.strip_prefix("boris-save:").and_then(|n| n.parse::<usize>().ok()) {
+                let h = {
+                    let state = self.ivars().state.borrow();
+                    match (&state.viewing, state.explore.person) {
+                        (Some(v), true) => v.highlights.get(i).cloned(),
+                        _ => state.explore.highlights.get(i).cloned(),
+                    }
+                };
+                if let Some(item) = h.as_ref().and_then(|h| item_for_source(&h.source)) {
+                    self.save_to_my_list(item);
+                }
                 return objc2::runtime::Bool::YES;
             }
             if let Some(pk) = s.strip_prefix("boris-person:").and_then(boris_nostr::parse_public_key) {
@@ -936,6 +964,13 @@ define_class!(
         fn action_row_open(&self, _sender: Option<&AnyObject>) {
             if let Some(item) = self.context_item() {
                 open_item_in_browser(&item);
+            }
+        }
+
+        #[unsafe(method(rowSave:))]
+        fn action_row_save(&self, _sender: Option<&AnyObject>) {
+            if let Some(item) = self.context_item() {
+                self.save_to_my_list(item);
             }
         }
 
@@ -1487,11 +1522,28 @@ impl Controller {
         }
         self.update_reader_bar();
         self.ui(|ui| ui.table.reloadData());
+        self.render_feed_if_visible();
         self.set_status("Saving to your reading list\u{2026}");
         spawn(async move {
             let result = session.save_item(&item).await.map_err(|e| e.to_string());
             post(Msg::SavedToMine { key, result });
         });
+    }
+
+    /// The open item isn't in your reading list (nor being saved to it).
+    fn current_not_in_my_list(&self) -> bool {
+        let state = self.ivars().state.borrow();
+        let Some(key) = state.current.as_ref().map(|c| c.item.key()) else { return false };
+        match &state.viewing {
+            Some(v) => !v.in_mine(&key) && !v.saving.contains(&key),
+            None => !state.items.iter().any(|i| i.key() == key) && !state.saving_mine.contains(&key),
+        }
+    }
+
+    fn render_feed_if_visible(&self) {
+        if self.ivars().state.borrow().explore.visible {
+            self.render_feed();
+        }
     }
 
     /// The bar over the reader while viewing someone: "‹ <name>" and Save.
@@ -1780,7 +1832,26 @@ impl Controller {
                 let small = NSFont::systemFontOfSize(11.0);
                 let person_link = (level != render::Level::Mine && person.is_none()).then(|| format!("boris-person:{}", h.pubkey));
                 append(&text, &who, &small, &NSColor::secondaryLabelColor(), person_link.as_deref().or(Some(&link)));
-                append(&text, &format!(" \u{00B7} {}\n\n", meta.join(" \u{00B7} ")), &small, &NSColor::tertiaryLabelColor(), Some(&link));
+                append(&text, &format!(" \u{00B7} {}", meta.join(" \u{00B7} ")), &small, &NSColor::tertiaryLabelColor(), Some(&link));
+                // Save the highlight's source to your list (filled once it's there).
+                if let Some(item) = item_for_source(&h.source) {
+                    let key = item.key();
+                    let (saved, saving) = match &state.viewing {
+                        Some(v) => (v.in_mine(&key), v.saving.contains(&key)),
+                        None => (state.items.iter().any(|i| i.key() == key), state.saving_mine.contains(&key)),
+                    };
+                    let tint = if person.is_some() { viewing_color() } else { NSColor::secondaryLabelColor() };
+                    let (symbol, label) = match (saved, saving) {
+                        (true, _) => ("bookmark.fill", "Saved"),
+                        (_, true) => ("bookmark", "Saving\u{2026}"),
+                        _ => ("bookmark", "Save"),
+                    };
+                    let save_link = (!saved && !saving).then(|| format!("boris-save:{idx}"));
+                    append(&text, "   ", &small, &NSColor::tertiaryLabelColor(), None);
+                    append_symbol(&text, symbol, label, 11.0, &tint, save_link.as_deref());
+                    append(&text, &format!(" {label}"), &small, &tint, save_link.as_deref());
+                }
+                append(&text, "\n\n", &small, &NSColor::tertiaryLabelColor(), None);
                 unsafe {
                     text.addAttribute_value_range(objc2_app_kit::NSParagraphStyleAttributeName, &para, NSRange::new(start, quote_end - start));
                     text.addAttribute_value_range(objc2_app_kit::NSParagraphStyleAttributeName, &under, NSRange::new(quote_end, text.length() - quote_end));
@@ -2092,7 +2163,8 @@ impl Controller {
         // Right-click a row: Open in Browser, Copy Link, Archive, Delete.
         {
             let menu = NSMenu::new(mtm);
-            let entries: [(&str, Sel, NSInteger); 4] = [
+            let entries: [(&str, Sel, NSInteger); 5] = [
+                ("Save to My List", sel!(rowSave:), 5),
                 ("Open in Browser", sel!(rowOpen:), 1),
                 ("Copy Link", sel!(rowCopy:), 2),
                 ("Archive", sel!(rowArchive:), 3),
@@ -2250,7 +2322,13 @@ impl Controller {
                 Some(i) => unsafe { objc2_app_kit::NSButton::buttonWithImage_target_action(&i, Some(target), Some(sel!(profileBack:)), mtm) },
                 None => unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("\u{2039}"), Some(target), Some(sel!(profileBack:)), mtm) },
             };
-            b.setBezelStyle(objc2_app_kit::NSBezelStyle::Circular);
+            // Just the arrow: no bezel, a system colour that suits light and dark.
+            b.setBordered(false);
+            b.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            if let Some(i) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("chevron.left"), Some(&ns("Back to Explore"))) {
+                let config = objc2_app_kit::NSImageSymbolConfiguration::configurationWithPointSize_weight(17.0, unsafe { objc2_app_kit::NSFontWeightSemibold });
+                b.setImage(i.imageWithSymbolConfiguration(&config).as_deref());
+            }
             b.setToolTip(Some(&ns("Back to Explore (\u{21E7}\u{2318}B)")));
             b.setFrame(rect(14.0, 720.0 - 14.0 - 30.0, 30.0, 30.0));
             b.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
@@ -2953,6 +3031,7 @@ impl Controller {
                 };
                 self.ui(|ui| ui.table.reloadData());
                 self.update_reader_bar();
+                self.render_feed_if_visible();
                 match result {
                     Ok(_) => self.set_status(&match name {
                         Some(n) => format!("Saved to your reading list \u{00B7} still viewing {n}"),
@@ -5376,6 +5455,25 @@ fn view_controller(mtm: MainThreadMarker, view: &NSView) -> Retained<NSViewContr
     let vc = NSViewController::new(mtm);
     vc.setView(view);
     vc
+}
+
+/// Appends an SF Symbol drawn in `color` (as a text attachment), optionally a link.
+fn append_symbol(text: &NSMutableAttributedString, symbol: &str, label: &str, size: f64, color: &NSColor, link: Option<&str>) {
+    let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), Some(&ns(label))) else { return };
+    let config = objc2_app_kit::NSImageSymbolConfiguration::configurationWithPointSize_weight(size, unsafe { objc2_app_kit::NSFontWeightRegular })
+        .configurationByApplyingConfiguration(&objc2_app_kit::NSImageSymbolConfiguration::configurationWithHierarchicalColor(color));
+    let Some(image) = image.imageWithSymbolConfiguration(&config) else { return };
+    let attachment = objc2_app_kit::NSTextAttachment::new();
+    let sz = image.size();
+    attachment.setImage(Some(&image));
+    attachment.setBounds(NSRect::new(NSPoint::new(0.0, -2.0), sz));
+    let start = text.length();
+    text.appendAttributedString(&<NSAttributedString as objc2_app_kit::NSAttributedStringAttachmentConveniences>::attributedStringWithAttachment(&attachment));
+    if let Some(l) = link {
+        if let Some(url) = NSURL::URLWithString(&ns(l)) {
+            unsafe { text.addAttribute_value_range(objc2_app_kit::NSLinkAttributeName, &url, NSRange::new(start, text.length() - start)) };
+        }
+    }
 }
 
 fn append(text: &NSMutableAttributedString, s: &str, font: &NSFont, color: &NSColor, link: Option<&str>) {
