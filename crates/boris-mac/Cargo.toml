@@ -24,3 +24,6 @@ rodio = { version = "0.23", default-features = false, features = ["playback", "m
 chrono = { version = "0.4", default-features = false, features = ["std", "alloc"] }
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 objc2-pdf-kit = "0.3"
+objc2-quartz-core = "0.3"
+objc2-core-image = "0.3"
+objc2-core-graphics = "0.3"

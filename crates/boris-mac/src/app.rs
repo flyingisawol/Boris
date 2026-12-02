@@ -300,6 +300,8 @@ struct Ui {
     reader: Retained<NSTextView>,
     /// Shows a PDF's pages, in place of `reader`.
     pdf_view: Retained<objc2_pdf_kit::PDFView>,
+    /// Tints the PDF's pages to the reader's paper (see `pagetint`).
+    page_tints: Retained<crate::pagetint::PageTints>,
     /// Find bar over the PDF (search field, "3 of 12", ‹ ›, Done).
     pdf_find: PdfFindBar,
     panel: Retained<NSTextView>,
@@ -2446,6 +2448,7 @@ impl Controller {
         let sidebar_item = NSSplitViewItem::sidebarWithViewController(&view_controller(mtm, &sidebar));
         sidebar_item.setMinimumThickness(240.0);
         sidebar_item.setMaximumThickness(460.0);
+        let page_tints = crate::pagetint::PageTints::new(mtm, false);
         let middle = self.build_explore(mtm, &reader_scroll);
         pdf_view.setFrame(middle.bounds());
         middle.addSubview(&pdf_view);
@@ -2545,7 +2548,7 @@ impl Controller {
         window.makeKeyAndOrderFront(None);
         app.activate();
 
-        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, profile_bar, profile_label, save_column, reader_bar, feed_back, status, reader, pdf_view, pdf_find, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
+        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, profile_bar, profile_label, save_column, reader_bar, feed_back, status, reader, pdf_view, page_tints, pdf_find, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
         // The toolbar asks its delegate for items now, so attach it once
         // the views (including the theme item) are in place.
         window.setToolbar(Some(&toolbar));
@@ -4026,6 +4029,7 @@ impl Controller {
     /// Tints highlights on the PDF's pages. `anchor` = find each quote again
     /// (highlights changed); otherwise only the colours change (focus fade).
     fn apply_pdf_highlights(&self, anchor: bool) {
+        let dark = is_dark(mtm());
         let mut state = self.ivars().state.borrow_mut();
         let me = state.session.as_ref().map(|s| s.public_key().to_hex());
         let show = state.highlight_show;
@@ -4045,7 +4049,7 @@ impl Controller {
             let mine = me.as_deref() == Some(h.pubkey.as_str());
             let level = level_of(&h.pubkey, me.as_deref(), &circle);
             let Some(color) = render::highlight_color(level, if is_focused { strength } else { 0.0 }, show.tints(mine)) else { continue };
-            unsafe { sel.setColor(Some(&color)) };
+            unsafe { sel.setColor(Some(&crate::pagetint::for_page(&color, dark))) };
             tinted.push((is_focused, sel.clone()));
         }
         // The focused one last, so it's drawn on top.
@@ -4056,7 +4060,7 @@ impl Controller {
         if let Some((_, matches, at)) = &cur.pdf_find {
             for (i, m) in matches.iter().enumerate() {
                 let alpha = if i == *at { 0.75 } else { 0.3 };
-                unsafe { m.setColor(Some(&NSColor::systemYellowColor().colorWithAlphaComponent(alpha))) };
+                unsafe { m.setColor(Some(&crate::pagetint::for_page(&NSColor::systemYellowColor().colorWithAlphaComponent(alpha), dark))) };
                 list.push(m.clone());
             }
             if let Some(m) = matches.get(*at) {
@@ -5422,7 +5426,10 @@ fn toolbar_identifiers() -> Retained<objc2_foundation::NSArray<NSString>> {
 }
 
 fn is_dark(mtm: MainThreadMarker) -> bool {
-    let appearance = NSApplication::sharedApplication(mtm).effectiveAppearance();
+    // The appearance Boris set (if any) is current at once; the effective
+    // one only catches up a moment after a switch.
+    let app = NSApplication::sharedApplication(mtm);
+    let appearance = app.appearance().unwrap_or_else(|| app.effectiveAppearance());
     let names = unsafe { objc2_foundation::NSArray::from_slice(&[objc2_app_kit::NSAppearanceNameAqua, objc2_app_kit::NSAppearanceNameDarkAqua]) };
     appearance
         .bestMatchFromAppearancesWithNames(&names)
@@ -5483,9 +5490,15 @@ impl Controller {
             if let Some(scroll) = ui.reader.enclosingScrollView() {
                 scroll.setBackgroundColor(&color);
             }
-            // Around a PDF's pages: the same paper as articles.
+            // Around a PDF's pages: the same paper as articles; the pages
+            // themselves are tinted to it.
             unsafe { ui.pdf_view.setBackgroundColor(&color) };
+            crate::pagetint::PageTints::install(&ui.page_tints, &ui.pdf_view, is_dark(mtm()));
         });
+        // Highlight colours on a PDF depend on the tint.
+        if self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.pdf.is_some()) {
+            self.apply_pdf_highlights(false);
+        }
         let feed = self.ivars().state.borrow().explore_ui.as_ref().map(|e| e.text.clone());
         if let Some(text) = feed {
             text.setBackgroundColor(&color);

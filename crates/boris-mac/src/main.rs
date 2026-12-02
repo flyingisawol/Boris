@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod library;
 mod paper;
+mod pagetint;
 mod pdf;
 mod qr;
 mod render;
