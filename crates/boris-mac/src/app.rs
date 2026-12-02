@@ -290,6 +290,8 @@ struct Ui {
     save_column: Retained<NSTableColumn>,
     /// Over the reader while viewing someone: back to them, and save.
     reader_bar: ReaderBar,
+    /// A lone ‹ in the reader's corner after opening a highlight from Explore.
+    feed_back: Retained<objc2_app_kit::NSButton>,
     status: Retained<NSTextField>,
     reader: Retained<NSTextView>,
     /// Shows a PDF's pages, in place of `reader`.
@@ -1494,12 +1496,15 @@ impl Controller {
 
     /// The bar over the reader while viewing someone: "‹ <name>" and Save.
     fn update_reader_bar(&self) {
-        let (show, name, state_of_save, viewing) = {
+        let (show, name, state_of_save, viewing, chevron) = {
             let state = self.ivars().state.borrow();
             let v = state.viewing.as_ref();
             let cur = state.current.as_ref();
             let from_feed = cur.is_some_and(|c| c.from_feed);
-            let show = (v.is_some() || from_feed) && cur.is_some() && !state.explore.visible;
+            let reading = cur.is_some() && !state.explore.visible;
+            // Not viewing anyone: just the corner chevron back to Explore.
+            let chevron = reading && from_feed && v.is_none();
+            let show = reading && v.is_some();
             let key = cur.map(|c| c.item.key()).unwrap_or_default();
             let save = match v {
                 Some(v) if v.in_mine(&key) => 2,
@@ -1514,10 +1519,11 @@ impl Controller {
                 Some(v) if !from_feed || state.explore.person => format!("{}'s highlights", v.name),
                 _ => "Explore".to_string(),
             };
-            (show, back, save, v.is_some())
+            (show, back, save, v.is_some(), chevron)
         };
         let changed = self
             .ui(|ui| {
+                ui.feed_back.setHidden(!chevron);
                 let rb = &ui.reader_bar;
                 let changed = rb.bar.isHidden() == show;
                 rb.bar.setHidden(!show);
@@ -2237,6 +2243,21 @@ impl Controller {
             ReaderBar { bar, back, save, tint }
         };
 
+        let feed_back = {
+            let target: &AnyObject = self;
+            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("chevron.left"), Some(&ns("Back to Explore")));
+            let b = match image {
+                Some(i) => unsafe { objc2_app_kit::NSButton::buttonWithImage_target_action(&i, Some(target), Some(sel!(profileBack:)), mtm) },
+                None => unsafe { objc2_app_kit::NSButton::buttonWithTitle_target_action(&ns("\u{2039}"), Some(target), Some(sel!(profileBack:)), mtm) },
+            };
+            b.setBezelStyle(objc2_app_kit::NSBezelStyle::Circular);
+            b.setToolTip(Some(&ns("Back to Explore (\u{21E7}\u{2318}B)")));
+            b.setFrame(rect(14.0, 720.0 - 14.0 - 30.0, 30.0, 30.0));
+            b.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+            b.setHidden(true);
+            b
+        };
+
         // Floating "Highlight" button, shown above a selection in the reader.
         let highlight_button = {
             // Drawn as our own pill (a filled box) rather than a tinted system
@@ -2317,6 +2338,8 @@ impl Controller {
         middle.addSubview(&pdf_find.bar);
         reader_bar.bar.setFrame(rect(0.0, b.size.height - READER_BAR_HEIGHT, b.size.width, READER_BAR_HEIGHT));
         middle.addSubview(&reader_bar.bar);
+        feed_back.setFrame(rect(14.0, b.size.height - 14.0 - 30.0, 30.0, 30.0));
+        middle.addSubview(&feed_back);
         let reader_item = NSSplitViewItem::splitViewItemWithViewController(&view_controller(mtm, &middle));
         reader_item.setMinimumThickness(420.0);
         let panel_item = NSSplitViewItem::inspectorWithViewController(&view_controller(mtm, &panel_scroll));
@@ -2406,7 +2429,7 @@ impl Controller {
         window.makeKeyAndOrderFront(None);
         app.activate();
 
-        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, profile_bar, profile_label, save_column, reader_bar, status, reader, pdf_view, pdf_find, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
+        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, profile_bar, profile_label, save_column, reader_bar, feed_back, status, reader, pdf_view, pdf_find, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
         // The toolbar asks its delegate for items now, so attach it once
         // the views (including the theme item) are in place.
         window.setToolbar(Some(&toolbar));
