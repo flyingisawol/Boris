@@ -14,7 +14,7 @@ Download the binary from the [release](https://github.com/flyingisawol/Boris/rel
 
 Two ways to sign in:
 
-- **Paste your `nsec`** (or `ncryptsec`). It's stored in the macOS login Keychain (service `com.withboris.native`) and never leaves the machine.
+- **Paste your `nsec`**. It's stored in the macOS login Keychain (service `com.withboris.native`) and never leaves the machine.
 - **Use a remote signer** (NIP-46 / Nostr Connect). Scan the QR code with Amber, nsec.app or another signer, or paste a `bunker://` link. Boris never holds your key; only the pairing is kept in the Keychain, so later launches reconnect without pairing again.
 
 The extension has its own copy of the key, encrypted with a passphrase
