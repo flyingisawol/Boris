@@ -5106,7 +5106,7 @@ fn explore_toolbar_item(target: &Controller) -> Retained<objc2_app_kit::NSToolba
     item.setToolTip(Some(&ns("Explore highlights (\u{21E7}\u{2318}E)")));
     // A little larger than the other toolbar symbols: it's the way home.
     let large = objc2_app_kit::NSImageSymbolConfiguration::configurationWithScale(objc2_app_kit::NSImageSymbolScale::Large);
-    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("sparkles"), Some(&ns("Explore highlights")))
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns("figure.hiking"), Some(&ns("Explore highlights")))
         .and_then(|i| i.imageWithSymbolConfiguration(&large));
     item.setImage(image.as_deref());
     unsafe {
