@@ -35,6 +35,10 @@ pub struct Prepared {
     /// see them. `None` for web pages.
     #[serde(default)]
     pub source_author: Option<String>,
+    /// For a PDF: the downloaded file, shown as its pages (`doc` then only
+    /// carries the title and URL).
+    #[serde(default)]
+    pub pdf: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -43,6 +47,7 @@ pub struct Library {
     reader: Reader,
     documents: PathBuf,
     images: PathBuf,
+    pdfs: PathBuf,
     /// One warm pass at a time; a later pass then only fills the gaps.
     warming: Arc<tokio::sync::Mutex<()>>,
 }
@@ -55,9 +60,11 @@ impl Library {
     pub fn new(session: Session, reader: Reader, base: PathBuf) -> Self {
         let documents = base.join("documents");
         let images = base.join("images");
+        let pdfs = base.join("pdfs");
         let _ = std::fs::create_dir_all(&documents);
         let _ = std::fs::create_dir_all(&images);
-        Library { session, reader, documents, images, warming: Default::default() }
+        let _ = std::fs::create_dir_all(&pdfs);
+        Library { session, reader, documents, images, pdfs, warming: Default::default() }
     }
 
     fn doc_path(&self, item: &ReadingItem) -> PathBuf {
@@ -79,7 +86,11 @@ impl Library {
                 return None;
             }
         }
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+        let prepared: Prepared = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        if prepared.pdf.as_ref().is_some_and(|p| !p.exists()) {
+            return None;
+        }
+        Some(prepared)
     }
 
     /// Image bytes from disk, if downloaded before.
@@ -118,7 +129,21 @@ impl Library {
         let mut highlight_target = item.target.clone();
         let mut source_author: Option<String> = None;
         let doc = match &item.target {
-            ItemTarget::Web { url } => self.reader.read_url(url).await.map_err(|e| e.to_string())?,
+            ItemTarget::Web { url } => {
+                // A .pdf link is fetched as a PDF straight away; any other
+                // link that turns out to serve one is too.
+                if boris_reader::looks_like_pdf(url) {
+                    match self.pdf(url).await {
+                        Err(boris_reader::ReaderError::NotPdf) => {}
+                        other => return other.map_err(|e| e.to_string()),
+                    }
+                }
+                match self.reader.read_url(url).await {
+                    Ok(doc) => doc,
+                    Err(e) if e.may_be_pdf() => return self.pdf(url).await.map_err(|e| e.to_string()),
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
             ItemTarget::Article { coordinate } => match session.fetch_article(coordinate, item.relay_hint.as_deref()).await {
                 Ok(Some(article)) => {
                     source_author = Some(article.pubkey.clone());
@@ -154,7 +179,22 @@ impl Library {
                 Err(e) => return Err(e.to_string()),
             },
         };
-        Ok(Prepared { doc, highlight_target, source_author })
+        Ok(Prepared { doc, highlight_target, source_author, pdf: None })
+    }
+
+    /// Downloads a PDF and stores it; the prepared document points at the file.
+    async fn pdf(&self, url: &str) -> Result<Prepared, boris_reader::ReaderError> {
+        let bytes = self.reader.fetch_pdf(url).await?;
+        let path = self.pdfs.join(format!("{:016x}.pdf", fnv1a(url)));
+        std::fs::write(&path, &bytes).map_err(|e| boris_reader::ReaderError::Http(e.to_string()))?;
+        let title = crate::pdf::Pdf::from_bytes(&bytes).and_then(|p| p.title()).unwrap_or_else(|| pdf_name(url));
+        let meta = boris_core::Meta { title, url: Some(url.to_string()), site_name: url_host(url), ..Default::default() };
+        Ok(Prepared {
+            doc: Document { meta, blocks: vec![] },
+            highlight_target: ItemTarget::Web { url: url.to_string() },
+            source_author: None,
+            pdf: Some(path),
+        })
     }
 
     /// Prepares the first [`WARM_COUNT`] items — document, images and
@@ -226,4 +266,14 @@ pub fn note_with_article(note: Document, article: Document) -> Document {
         meta: boris_core::Meta { byline: Some(format!("shared by {shared_by}")), ..article.meta },
         blocks,
     }
+}
+
+/// "bitcoin.pdf" from ".../bitcoin.pdf?x=1" (a fallback title).
+fn pdf_name(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/').rsplit('/').next().unwrap_or(url).to_string()
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split("://").nth(1)?;
+    Some(rest.split(['/', '?', '#']).next()?.trim_start_matches("www.").to_string())
 }

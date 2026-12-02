@@ -271,6 +271,8 @@ struct Ui {
     field: Retained<NSTextField>,
     status: Retained<NSTextField>,
     reader: Retained<NSTextView>,
+    /// Shows a PDF's pages, in place of `reader`.
+    pdf_view: Retained<objc2_pdf_kit::PDFView>,
     panel: Retained<NSTextView>,
     theme_item: Retained<objc2_app_kit::NSToolbarItem>,
     highlight_button: Retained<objc2_app_kit::NSBox>,
@@ -303,6 +305,10 @@ struct Current {
     audio_cards: Vec<AudioCard>,
     /// Highlights opened by link (kept even if their author isn't followed).
     pinned: Vec<Highlight>,
+    /// A PDF shown as its pages (then `anchors` are offsets in its text).
+    pdf: Option<std::rc::Rc<crate::pdf::Pdf>>,
+    /// PDF selections of anchored highlights, parallel to `highlights`.
+    pdf_selections: Vec<Option<Retained<objc2_pdf_kit::PDFSelection>>>,
 }
 
 /// An inline audio player laid over its placeholder in the reader text.
@@ -612,6 +618,11 @@ define_class!(
 
         #[unsafe(method(actualSizeText:))]
         fn action_actual(&self, _sender: Option<&AnyObject>) {
+            // A PDF goes back to fitting the pane.
+            if self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.pdf.is_some()) {
+                self.ui(|ui| unsafe { ui.pdf_view.setAutoScales(true) });
+                return;
+            }
             let delta = 1.0 - self.ivars().state.borrow().scale;
             self.zoom(delta);
         }
@@ -792,6 +803,19 @@ define_class!(
         #[unsafe(method(undoLastChange:))]
         fn action_undo_last(&self, _target: Option<&AnyObject>) {
             self.undo_last_change();
+        }
+
+        #[unsafe(method(pdfScrolled:))]
+        fn action_pdf_scrolled(&self, _n: &NSNotification) {
+            let shown = self.ui(|ui| !ui.highlight_button.isHidden() || unsafe { ui.pdf_view.currentSelection() }.is_some()).unwrap_or(false);
+            if shown {
+                self.update_highlight_button();
+            }
+        }
+
+        #[unsafe(method(pdfSelectionChanged:))]
+        fn action_pdf_selection_changed(&self, _n: &NSNotification) {
+            self.update_highlight_button();
         }
 
         #[unsafe(method(highlightNav:))]
@@ -1118,6 +1142,7 @@ impl Controller {
             e.reader_scroll.setHidden(true);
             e.feed.setHidden(false);
         }
+        self.ui(|ui| ui.pdf_view.setHidden(true));
         self.ui(|ui| {
             unsafe { ui.table.deselectAll(None) };
             ui.highlight_button.setHidden(true);
@@ -1144,8 +1169,23 @@ impl Controller {
         }
         if let Some(e) = self.explore_ui() {
             e.feed.setHidden(true);
-            e.reader_scroll.setHidden(false);
         }
+        let pdf = self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.pdf.is_some());
+        self.show_pdf_pane(pdf);
+    }
+
+    /// Shows the PDF pane (`true`) or the text reader in the middle column.
+    fn show_pdf_pane(&self, pdf: bool) {
+        if let Some(e) = self.explore_ui() {
+            e.reader_scroll.setHidden(pdf);
+        }
+        self.ui(|ui| {
+            ui.pdf_view.setHidden(!pdf);
+            if !pdf {
+                unsafe { ui.pdf_view.setDocument(None) };
+            }
+            ui.highlight_button.setHidden(true);
+        });
     }
 
     /// Stored feed at once, then relays (only what's new after the first
@@ -1515,6 +1555,23 @@ impl Controller {
             );
         }
 
+        // PDF pages, shown in the reader's place for PDF links.
+        let pdf_view = unsafe {
+            let v = objc2_pdf_kit::PDFView::initWithFrame(objc2_pdf_kit::PDFView::alloc(mtm), rect(0.0, 0.0, 640.0, 720.0));
+            v.setAutoScales(true);
+            v.setDisplayMode(objc2_pdf_kit::PDFDisplayMode::SinglePageContinuous);
+            v.setDisplaysPageBreaks(true);
+            v.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+            v.setHidden(true);
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                self,
+                sel!(pdfSelectionChanged:),
+                Some(objc2_pdf_kit::PDFViewSelectionChangedNotification),
+                Some(&v),
+            );
+            v
+        };
+
         // Floating "Highlight" button, shown above a selection in the reader.
         let highlight_button = {
             // Drawn as our own pill (a filled box) rather than a tinted system
@@ -1588,6 +1645,8 @@ impl Controller {
         sidebar_item.setMinimumThickness(240.0);
         sidebar_item.setMaximumThickness(460.0);
         let middle = self.build_explore(mtm, &reader_scroll);
+        pdf_view.setFrame(middle.bounds());
+        middle.addSubview(&pdf_view);
         let reader_item = NSSplitViewItem::splitViewItemWithViewController(&view_controller(mtm, &middle));
         reader_item.setMinimumThickness(420.0);
         let panel_item = NSSplitViewItem::inspectorWithViewController(&view_controller(mtm, &panel_scroll));
@@ -1677,7 +1736,7 @@ impl Controller {
         window.makeKeyAndOrderFront(None);
         app.activate();
 
-        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, status, reader, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
+        self.ivars().state.borrow_mut().ui = Some(Ui { window: window.clone(), table, field, status, reader, pdf_view, panel, theme_item, highlight_button, sidebar_item: sidebar_item.clone(), filter_control, hl_nav_item, hl_nav, hl_count_item, hl_count, hl_toggle_item });
         // The toolbar asks its delegate for items now, so attach it once
         // the views (including the theme item) are in place.
         window.setToolbar(Some(&toolbar));
@@ -2010,6 +2069,25 @@ impl Controller {
                                 list.push(p.clone());
                             }
                         }
+                        // Development: BORIS_DEV_FAKE_HIGHLIGHTS="quote|quote" adds
+                        // local-only highlights (yours), to see how they're drawn.
+                        if let Ok(quotes) = std::env::var("BORIS_DEV_FAKE_HIGHLIGHTS") {
+                            let me = state.session.as_ref().map(|s| s.public_key().to_hex()).unwrap_or_default();
+                            for (i, q) in quotes.split('|').enumerate() {
+                                list.push(Highlight {
+                                    event_id: format!("dev-{i}"),
+                                    pubkey: me.clone(),
+                                    created_at: boris_nostr::now(),
+                                    text: q.to_string(),
+                                    context: None,
+                                    comment: None,
+                                    source: boris_core::events::HighlightSource::Url(String::new()),
+                                    authors: vec![],
+                                    source_hint: None,
+                                });
+                            }
+                        }
+                        let cur = state.current.as_mut().expect("current");
                         cur.highlights = Some(list);
                     }
                 }
@@ -2076,6 +2154,14 @@ impl Controller {
             Msg::DevPlayAudio(i) => self.toggle_audio(i),
             Msg::DevJump(id) => self.jump_to_anchor(&id),
             Msg::DevSelectText(loc, len) => {
+                let pdf = self.ivars().state.borrow().current.as_ref().and_then(|c| c.pdf.clone());
+                if let Some(sel) = pdf.as_ref().and_then(|p| p.selection(NSRange::new(loc, len))) {
+                    self.ui(|ui| unsafe {
+                        ui.window.makeFirstResponder(Some(&ui.pdf_view));
+                        ui.pdf_view.setCurrentSelection(Some(&sel));
+                    });
+                    return;
+                }
                 self.ui(|ui| {
                     ui.window.makeFirstResponder(Some(&ui.reader));
                     ui.reader.setSelectedRange(NSRange::new(loc, len));
@@ -2555,7 +2641,7 @@ impl Controller {
         let (item, gen, session, library) = {
             let mut state = self.ivars().state.borrow_mut();
             state.gen += 1;
-            state.current = Some(Current { item: item.clone(), doc: None, rendered: None, highlights: None, anchors: vec![], highlight_target: None, source_author: None, focused: None, focus_strength: 0.0, fade_token: 0, audio_cards: vec![], pinned: vec![] });
+            state.current = Some(Current { item: item.clone(), doc: None, rendered: None, highlights: None, anchors: vec![], highlight_target: None, source_author: None, focused: None, focus_strength: 0.0, fade_token: 0, audio_cards: vec![], pinned: vec![], pdf: None, pdf_selections: vec![] });
             (item, state.gen, state.session.clone(), state.library.clone())
         };
         let (Some(session), Some(library)) = (session, library) else {
@@ -2568,15 +2654,11 @@ impl Controller {
         let opened = std::time::Instant::now();
         // Prepared: render straight from disk, no network.
         if let Some(prepared) = library.cached(&item) {
-            if let Some(cur) = self.ivars().state.borrow_mut().current.as_mut() {
-                cur.doc = Some(prepared.doc);
-                cur.highlight_target = Some(prepared.highlight_target.clone());
-                cur.source_author = prepared.source_author.clone();
-            }
             self.show_panel(&[], &[]);
-            self.rerender(true);
+            let target = prepared.highlight_target.clone();
+            self.show_prepared(prepared);
             boris_nostr::log(|| format!("STAGE open (prepared) {}: {:.1}ms", item.key().chars().take(40).collect::<String>(), opened.elapsed().as_secs_f64() * 1000.0));
-            spawn(load_highlights(session, prepared.highlight_target, gen));
+            spawn(load_highlights(session, target, gen));
             return;
         }
         self.show_message(&item.display_title(), "Loading…");
@@ -2611,16 +2693,54 @@ impl Controller {
                 }
             }
         };
+        self.show_prepared(doc);
+    }
+
+    /// Shows a prepared item: an article in the text reader, or a PDF's pages.
+    fn show_prepared(&self, prepared: crate::library::Prepared) {
+        let pdf = match &prepared.pdf {
+            Some(path) => match crate::pdf::Pdf::open(path) {
+                Some(pdf) => Some(std::rc::Rc::new(pdf)),
+                None => {
+                    self.show_message(&prepared.doc.meta.title, "This PDF couldn't be opened.\n\nUse File → Open Original (⇧⌘O) to read it in your browser.");
+                    return;
+                }
+            },
+            None => None,
+        };
         if let Some(cur) = self.ivars().state.borrow_mut().current.as_mut() {
-            cur.highlight_target = Some(doc.highlight_target);
-            cur.source_author = doc.source_author;
-            cur.doc = Some(doc.doc);
+            cur.highlight_target = Some(prepared.highlight_target);
+            cur.source_author = prepared.source_author;
+            cur.doc = Some(prepared.doc);
+            cur.pdf = pdf.clone();
+            cur.pdf_selections.clear();
         }
-        self.rerender(true);
+        match pdf {
+            Some(pdf) => {
+                self.show_pdf_pane(true);
+                self.ui(|ui| unsafe {
+                    ui.pdf_view.setDocument(Some(&pdf.doc));
+                    if let Some(first) = pdf.doc.pageAtIndex(0) {
+                        ui.pdf_view.goToPage(&first);
+                    }
+                });
+                self.watch_pdf_scrolling();
+                self.apply_highlights();
+                self.try_link_focus();
+            }
+            None => {
+                self.show_pdf_pane(false);
+                self.rerender(true);
+            }
+        }
     }
 
     /// Renders the current document (e.g. after load or zoom) and starts image loads.
     fn rerender(&self, scroll_top: bool) {
+        if self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.pdf.is_some()) {
+            self.apply_highlights();
+            return;
+        }
         let mtm = mtm();
         let (rendered, gen) = {
             let state = self.ivars().state.borrow();
@@ -2856,6 +2976,10 @@ impl Controller {
     }
 
     fn apply_highlights(&self) {
+        if self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.pdf.is_some()) {
+            self.apply_pdf_highlights(true);
+            return;
+        }
         let mut state = self.ivars().state.borrow_mut();
         let me = state.session.as_ref().map(|s| s.public_key().to_hex());
         let Some(cur) = state.current.as_mut() else { return };
@@ -2897,9 +3021,55 @@ impl Controller {
         self.show_panel(&highlights, &anchors);
     }
 
+    /// Tints highlights on the PDF's pages. `anchor` = find each quote again
+    /// (highlights changed); otherwise only the colours change (focus fade).
+    fn apply_pdf_highlights(&self, anchor: bool) {
+        let mut state = self.ivars().state.borrow_mut();
+        let me = state.session.as_ref().map(|s| s.public_key().to_hex());
+        let show = state.highlight_show;
+        let circle = state.explore.circle.clone();
+        let Some(cur) = state.current.as_mut() else { return };
+        let Some(pdf) = cur.pdf.clone() else { return };
+        let highlights = cur.highlights.clone().unwrap_or_default();
+        if anchor || cur.pdf_selections.len() != highlights.len() {
+            cur.anchors = highlights.iter().map(|h| pdf.find(&h.text, h.context.as_deref())).collect();
+            cur.pdf_selections = cur.anchors.iter().map(|a| a.and_then(|r| pdf.selection(r))).collect();
+        }
+        let (focused, strength) = (cur.focused.clone(), cur.focus_strength);
+        let mut tinted: Vec<(bool, Retained<objc2_pdf_kit::PDFSelection>)> = Vec::new();
+        for (h, sel) in highlights.iter().zip(&cur.pdf_selections) {
+            let Some(sel) = sel else { continue };
+            let is_focused = focused.as_deref() == Some(h.event_id.as_str());
+            let mine = me.as_deref() == Some(h.pubkey.as_str());
+            let level = level_of(&h.pubkey, me.as_deref(), &circle);
+            let Some(color) = render::highlight_color(level, if is_focused { strength } else { 0.0 }, show.tints(mine)) else { continue };
+            unsafe { sel.setColor(Some(&color)) };
+            tinted.push((is_focused, sel.clone()));
+        }
+        // The focused one last, so it's drawn on top.
+        tinted.sort_by_key(|(f, _)| *f);
+        let anchors = cur.anchors.clone();
+        drop(state);
+        let list: Vec<Retained<objc2_pdf_kit::PDFSelection>> = tinted.into_iter().map(|(_, s)| s).collect();
+        self.ui(|ui| unsafe { ui.pdf_view.setHighlightedSelections(Some(&objc2_foundation::NSArray::from_retained_slice(&list))) });
+        if anchor {
+            self.show_panel(&highlights, &anchors);
+        }
+    }
+
     /// The selected reader text as a highlight: (text, context). `None` if
     /// nothing highlightable is selected (or the item can't take highlights).
     fn selection_to_highlight(&self) -> Option<(String, Option<String>)> {
+        let pdf = {
+            let state = self.ivars().state.borrow();
+            let cur = state.current.as_ref()?;
+            cur.highlight_target.as_ref()?;
+            cur.pdf.clone()
+        };
+        if let Some(pdf) = pdf {
+            let selection = self.ui(|ui| unsafe { ui.pdf_view.currentSelection() })??;
+            return pdf.highlight_of(&selection);
+        }
         let sel = self.ui(|ui| ui.reader.selectedRange())?;
         if sel.length == 0 {
             return None;
@@ -2934,8 +3104,19 @@ impl Controller {
     /// Shows the floating Highlight button above the selection's first line.
     fn update_highlight_button(&self) {
         let show = self.selection_to_highlight().is_some();
+        let is_pdf = self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.pdf.is_some());
+        if is_pdf {
+            self.place_pdf_highlight_button(show);
+            return;
+        }
         self.ui(|ui| {
             let button = &ui.highlight_button;
+            // It lives in the text (so it scrolls with it); it may have been on a PDF.
+            let in_reader = unsafe { button.superview() }.is_some_and(|s| std::ptr::eq(&*s, &**ui.reader as &NSView));
+            if !in_reader {
+                button.removeFromSuperview();
+                ui.reader.addSubview(button);
+            }
             if !show {
                 button.setHidden(true);
                 return;
@@ -2956,6 +3137,55 @@ impl Controller {
             button.setFrameOrigin(NSPoint::new(x, y));
             button.setHidden(false);
         });
+    }
+
+    /// The Highlight button over a PDF selection, above its first line. It
+    /// sits on the PDF view itself (the pages' own view is scaled with the
+    /// zoom, which would scale the button too) and is moved as the pages
+    /// scroll or zoom.
+    fn place_pdf_highlight_button(&self, show: bool) {
+        self.ui(|ui| unsafe {
+            let button = &ui.highlight_button;
+            let view: &NSView = &ui.pdf_view;
+            if !button.superview().is_some_and(|s| std::ptr::eq(&*s, view)) {
+                button.removeFromSuperview();
+                view.addSubview(button);
+            }
+            let sel = ui.pdf_view.currentSelection();
+            let (true, Some(sel)) = (show, sel) else {
+                button.setHidden(true);
+                return;
+            };
+            let lines = sel.selectionsByLine();
+            let (Some(line), Some(page)) = (lines.firstObject(), sel.pages().firstObject()) else { return };
+            let r = ui.pdf_view.convertRect_fromPage(line.boundsForPage(&page), &page);
+            let size = button.frame().size;
+            let bounds = view.bounds();
+            // Above the line (below it if there's no room), kept inside the view.
+            let (above, below) = if view.isFlipped() {
+                (r.origin.y - size.height - 6.0, r.origin.y + r.size.height + 6.0)
+            } else {
+                (r.origin.y + r.size.height + 6.0, r.origin.y - size.height - 6.0)
+            };
+            let fits = |y: f64| y >= 0.0 && y + size.height <= bounds.size.height;
+            let y = if fits(above) { above } else { below };
+            let x = r.origin.x.clamp(4.0, (bounds.size.width - size.width - 4.0).max(4.0));
+            // Scrolled out of sight: hide until it's back.
+            button.setHidden(!fits(y));
+            button.setFrameOrigin(NSPoint::new(x, y));
+        });
+    }
+
+    /// Follow the PDF's scrolling and zooming with the Highlight button.
+    fn watch_pdf_scrolling(&self) {
+        let clip = self.ui(|ui| unsafe { ui.pdf_view.documentView() }.and_then(|d| d.enclosingScrollView()).map(|s| s.contentView())).flatten();
+        let Some(clip) = clip else { return };
+        clip.setPostsBoundsChangedNotifications(true);
+        unsafe {
+            let center = NSNotificationCenter::defaultCenter();
+            center.removeObserver_name_object(self, Some(objc2_app_kit::NSViewBoundsDidChangeNotification), Some(&clip));
+            center.addObserver_selector_name_object(self, sel!(pdfScrolled:), Some(objc2_app_kit::NSViewBoundsDidChangeNotification), Some(&clip));
+        }
     }
 
     /// Publishes the selection as a highlight (kind 9802). Shown immediately;
@@ -3006,8 +3236,12 @@ impl Controller {
         }
         self.start_focus_fade();
         self.ui(|ui| {
-            let end = ui.reader.selectedRange();
-            ui.reader.setSelectedRange(NSRange::new(end.location + end.length, 0));
+            if ui.pdf_view.isHidden() {
+                let end = ui.reader.selectedRange();
+                ui.reader.setSelectedRange(NSRange::new(end.location + end.length, 0));
+            } else {
+                unsafe { ui.pdf_view.clearSelection() };
+            }
             ui.highlight_button.setHidden(true);
         });
         self.set_status("Publishing highlight\u{2026}");
@@ -3239,6 +3473,10 @@ impl Controller {
             }
             range.map(|r| (r, level, show.tints(mine)))
         };
+        if self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.pdf.is_some()) {
+            self.apply_pdf_highlights(strength <= 0.0);
+            return;
+        }
         if strength <= 0.0 {
             self.apply_highlights();
             return;
@@ -3257,13 +3495,17 @@ impl Controller {
 
     /// Focuses highlight `i` and scrolls to it; it then fades back to soft.
     fn reveal_highlight(&self, i: usize) {
-        let range = {
+        let (range, pdf_sel) = {
             let mut state = self.ivars().state.borrow_mut();
             let Some(cur) = state.current.as_mut() else { return };
             cur.focused = cur.highlights.as_ref().and_then(|h| h.get(i)).map(|h| h.event_id.clone());
-            cur.anchors.get(i).copied().flatten()
+            (cur.anchors.get(i).copied().flatten(), cur.pdf.as_ref().and_then(|_| cur.pdf_selections.get(i).cloned().flatten()))
         };
         self.start_focus_fade();
+        if let Some(sel) = pdf_sel {
+            self.ui(|ui| unsafe { ui.pdf_view.goToSelection(&sel) });
+            return;
+        }
         if let Some(r) = range {
             self.ui(|ui| {
                 ui.reader.scrollRangeToVisible(r);
@@ -3274,6 +3516,13 @@ impl Controller {
 
     fn show_message(&self, title: &str, body: &str) {
         self.clear_audio_cards();
+        if let Some(cur) = self.ivars().state.borrow_mut().current.as_mut() {
+            cur.pdf = None;
+            cur.pdf_selections.clear();
+        }
+        if !self.ivars().state.borrow().explore.visible {
+            self.show_pdf_pane(false);
+        }
         let doc = Document {
             meta: boris_core::Meta { title: title.to_string(), ..Default::default() },
             blocks: vec![boris_core::Block::Paragraph(vec![boris_core::Span::plain(body)])],
@@ -3376,6 +3625,13 @@ impl Controller {
     }
 
     fn zoom(&self, delta: f64) {
+        if self.ivars().state.borrow().current.as_ref().is_some_and(|c| c.pdf.is_some()) {
+            self.ui(|ui| unsafe {
+                ui.pdf_view.setAutoScales(false);
+                ui.pdf_view.setScaleFactor((ui.pdf_view.scaleFactor() * (1.0 + delta)).clamp(0.25, 5.0));
+            });
+            return;
+        }
         {
             let mut state = self.ivars().state.borrow_mut();
             state.scale = (state.scale + delta).clamp(0.7, 1.8);

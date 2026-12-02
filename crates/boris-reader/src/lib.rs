@@ -24,9 +24,30 @@ pub enum ReaderError {
     TooLarge,
     #[error("No readable article was found on this page.")]
     NoArticle,
+    #[error("This link isn't a PDF.")]
+    NotPdf,
+}
+
+impl ReaderError {
+    /// The link served a PDF (or something that may be one) rather than a page.
+    pub fn may_be_pdf(&self) -> bool {
+        matches!(self, ReaderError::NotHtml(t) if t.contains("pdf") || t == "application/octet-stream" || t == "binary/octet-stream")
+    }
+}
+
+/// Whether a URL names a PDF file by its path (`…/paper.pdf`).
+pub fn looks_like_pdf(url: &str) -> bool {
+    Url::parse(url.trim()).is_ok_and(|u| u.path().to_ascii_lowercase().ends_with(".pdf"))
+}
+
+/// Whether `bytes` are a PDF file (the `%PDF-` signature near the start).
+pub fn is_pdf(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-")
 }
 
 const MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// PDFs (papers, books) run much larger than web pages.
+const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 const USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15 Boris/0.1";
 
@@ -143,6 +164,45 @@ impl Reader {
     }
 }
 
+impl Reader {
+    /// Downloads a PDF. Fails with [`ReaderError::NotPdf`] if the link
+    /// serves something else (e.g. an HTML landing page).
+    pub async fn fetch_pdf(&self, url: &str) -> Result<Vec<u8>, ReaderError> {
+        let parsed = Url::parse(url.trim()).map_err(|_| ReaderError::InvalidUrl)?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ReaderError::InvalidUrl);
+        }
+        let mut res = self
+            .client
+            .get(parsed)
+            .header(reqwest::header::ACCEPT, "application/pdf,*/*;q=0.5")
+            .send()
+            .await
+            .map_err(|e| ReaderError::Http(short_error(&e)))?;
+        if !res.status().is_success() {
+            return Err(ReaderError::Http(format!("HTTP {}", res.status().as_u16())));
+        }
+        if res.content_length().is_some_and(|l| l > MAX_PDF_BYTES) {
+            return Err(ReaderError::TooLarge);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(|e| ReaderError::Http(short_error(&e)))? {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() as u64 > MAX_PDF_BYTES {
+                return Err(ReaderError::TooLarge);
+            }
+            // Bail out early on an HTML page served for a .pdf link.
+            if bytes.len() >= 1024 && !is_pdf(&bytes) {
+                return Err(ReaderError::NotPdf);
+            }
+        }
+        if !is_pdf(&bytes) {
+            return Err(ReaderError::NotPdf);
+        }
+        Ok(bytes)
+    }
+}
+
 fn short_error(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "timed out".into()
@@ -244,6 +304,19 @@ fn take_title_heading(blocks: &mut Vec<Block>, title: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognises_pdfs() {
+        assert!(looks_like_pdf("https://bitcoin.org/bitcoin.pdf"));
+        assert!(looks_like_pdf("https://x.org/A/Paper.PDF?download=1"));
+        assert!(!looks_like_pdf("https://x.org/pdf-tools"));
+        assert!(is_pdf(b"%PDF-1.4\n..."));
+        assert!(is_pdf(b"\xef\xbb\xbf%PDF-1.7"));
+        assert!(!is_pdf(b"<!doctype html><html>"));
+        assert!(ReaderError::NotHtml("application/pdf".into()).may_be_pdf());
+        assert!(ReaderError::NotHtml("application/octet-stream".into()).may_be_pdf());
+        assert!(!ReaderError::NotHtml("image/png".into()).may_be_pdf());
+    }
 
     #[test]
     fn extracts_article_from_page() {

@@ -377,19 +377,25 @@ fn rgb(r: u8, g: u8, b: u8) -> Retained<NSColor> {
 /// `strength` blends from resting (0.0) to full (1.0), for the focus fade.
 /// With highlights hidden (`visible == false`) the resting state is no tint.
 pub fn apply_highlight(string: &NSMutableAttributedString, range: NSRange, level: Level, strength: f64, visible: bool) {
-    let (soft, full) = if level == Level::Mine { (0.14, 0.42) } else { (0.08, 0.32) };
-    let base = level.color();
-    let soft = if visible { soft } else { 0.0 };
-    if !visible && strength <= 0.0 {
+    let Some(color) = highlight_color(level, strength, visible) else {
         unsafe { string.removeAttribute_range(NSBackgroundColorAttributeName, range) };
         return;
-    }
-    let t = strength.clamp(0.0, 1.0);
-    let color = base.colorWithAlphaComponent(soft + (full - soft) * t);
+    };
     unsafe {
         string.removeAttribute_range(NSBackgroundColorAttributeName, range);
         add(string, NSBackgroundColorAttributeName, obj(&*color), range);
     }
+}
+
+/// A highlight's tint (see [`apply_highlight`]); `None` = not tinted.
+pub fn highlight_color(level: Level, strength: f64, visible: bool) -> Option<Retained<NSColor>> {
+    let (soft, full) = if level == Level::Mine { (0.14, 0.42) } else { (0.08, 0.32) };
+    let soft = if visible { soft } else { 0.0 };
+    if !visible && strength <= 0.0 {
+        return None;
+    }
+    let t = strength.clamp(0.0, 1.0);
+    Some(level.color().colorWithAlphaComponent(soft + (full - soft) * t))
 }
 
 fn url_host(u: &str) -> Option<String> {
