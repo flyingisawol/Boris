@@ -1840,16 +1840,17 @@ impl Controller {
                         Some(v) => (v.in_mine(&key), v.saving.contains(&key)),
                         None => (state.items.iter().any(|i| i.key() == key), state.saving_mine.contains(&key)),
                     };
-                    let tint = if person.is_some() { viewing_color() } else { NSColor::secondaryLabelColor() };
+                    // Just the bookmark: filled once it's in your list.
                     let (symbol, label) = match (saved, saving) {
-                        (true, _) => ("bookmark.fill", "Saved"),
+                        (true, _) => ("bookmark.fill", "In your list"),
                         (_, true) => ("bookmark", "Saving\u{2026}"),
-                        _ => ("bookmark", "Save"),
+                        _ => ("bookmark", "Save to My List"),
                     };
                     let save_link = (!saved && !saving).then(|| format!("boris-save:{idx}"));
                     append(&text, "   ", &small, &NSColor::tertiaryLabelColor(), None);
-                    append_symbol(&text, symbol, label, 11.0, &tint, save_link.as_deref());
-                    append(&text, &format!(" {label}"), &small, &tint, save_link.as_deref());
+                    let at = text.length();
+                    append_symbol(&text, symbol, label, 12.0, &NSColor::secondaryLabelColor(), save_link.as_deref());
+                    unsafe { text.addAttribute_value_range(objc2_app_kit::NSToolTipAttributeName, &*ns(label), NSRange::new(at, text.length() - at)) };
                 }
                 append(&text, "\n\n", &small, &NSColor::tertiaryLabelColor(), None);
                 unsafe {
