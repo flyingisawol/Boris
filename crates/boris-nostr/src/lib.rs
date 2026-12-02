@@ -170,13 +170,13 @@ pub const FEED_LIMIT: usize = 1000;
 pub const WOT_RELAYS: [&str; 2] = ["wss://wot.dergigi.com", "wss://wot.rejecttheframe.xyz"];
 
 /// Authors the feed's "Trusted" filter lets through, and how that was decided.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Trust {
     pub pubkeys: HashSet<String>,
     pub source: TrustSource,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TrustSource {
     /// Not worked out yet.
     #[default]
@@ -1159,6 +1159,32 @@ impl Session {
             }
             self.resolve_titles_local(list).await;
         }
+    }
+
+    /// The last trust answer for this user, saved so the feed's "Trusted"
+    /// filter works the moment Boris opens (a fresh check follows).
+    pub fn trust_cached(&self) -> Option<Trust> {
+        let bytes = std::fs::read(self.trust_path()).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn save_trust(&self, trust: &Trust) {
+        if trust.source == TrustSource::Unknown {
+            return;
+        }
+        if let Ok(json) = serde_json::to_vec(trust) {
+            let _ = std::fs::write(self.trust_path(), json);
+        }
+    }
+
+    fn trust_path(&self) -> std::path::PathBuf {
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        Path::new(&home).join(format!("Library/Application Support/com.withboris.native/trust-{}.json", &self.pubkey.to_hex()[..16]))
+    }
+
+    /// Display names from the store only (no network).
+    pub async fn names_stored(&self, pubkeys: &[String]) -> HashMap<String, String> {
+        self.names_local(pubkeys).await
     }
 
     fn misses_path(&self) -> std::path::PathBuf {

@@ -88,6 +88,8 @@ enum Msg {
     DevSelect(usize),
     /// A linked highlight fetched by id (it wasn't among the item's highlights).
     LinkedHighlight { gen: u64, highlight: Highlight },
+    /// The last saved trust answer (shown until the fresh check finishes).
+    FeedTrustCached(boris_nostr::Trust),
     /// The feed's highlights (and your circle), from the store or a sync.
     Feed { highlights: Vec<Highlight>, circle: HashSet<String> },
     FeedNames(std::collections::HashMap<String, String>),
@@ -1732,11 +1734,14 @@ impl Controller {
             if state.explore.syncing {
                 return;
             }
+            // Read before it's set: the first sync of a launch shows the
+            // stored feed straight away.
+            let first = !state.explore.synced_once;
             state.explore.syncing = true;
             state.explore.synced_once = true;
             state.explore.last_sync = boris_nostr::now();
             let newest = state.explore.highlights.first().map(|h| h.created_at);
-            (session, newest, !state.explore.synced_once)
+            (session, newest, first)
         };
         spawn(async move {
             let t = std::time::Instant::now();
@@ -1746,7 +1751,21 @@ impl Controller {
             // overlap because relays don't all have every event at once.
             let since = if first { None } else { newest.map(|s| s - 600) };
             if first {
-                post(Msg::Feed { highlights: session.highlight_feed_local().await, circle: circle.clone() });
+                // Everything already on this Mac, at once: the last trust
+                // answer (so "Trusted" hides nothing it shouldn't while the
+                // fresh check runs), the stored highlights, and stored names.
+                if let Some(trust) = session.trust_cached() {
+                    post(Msg::FeedTrustCached(trust));
+                }
+                let stored = session.highlight_feed_local().await;
+                let authors: Vec<String> = {
+                    let mut seen = HashSet::new();
+                    stored.iter().map(|h| h.pubkey.clone()).filter(|p| seen.insert(p.clone())).collect()
+                };
+                let names = session.names_stored(&authors).await;
+                boris_nostr::log(|| format!("STAGE feed (stored): {} highlights, {} names in {:.0}ms", stored.len(), names.len(), t.elapsed().as_secs_f64() * 1000.0));
+                post(Msg::FeedNames(names));
+                post(Msg::Feed { highlights: stored, circle: circle.clone() });
             }
             let highlights = match session.sync_highlight_feed(since).await {
                 Ok(h) => h,
@@ -1767,6 +1786,7 @@ impl Controller {
             };
             let (_, trust) = tokio::join!(names, session.trusted_authors(&authors));
             boris_nostr::log(|| format!("STAGE feed trust: {:?}, {} trusted, {:.1}s", trust.source, trust.pubkeys.len(), t.elapsed().as_secs_f64()));
+            session.save_trust(&trust);
             post(Msg::FeedTrust(trust));
         });
     }
@@ -1774,6 +1794,7 @@ impl Controller {
     /// Renders the feed's cards: quote, comment, who · when · where.
     fn render_feed(&self) {
         let Some(e) = self.explore_ui() else { return };
+        let started = std::time::Instant::now();
         let me = self.ivars().state.borrow().session.as_ref().map(|s| s.public_key().to_hex());
         let text = NSMutableAttributedString::new();
         let (shown, total, hidden_untrusted, summary) = {
@@ -1904,6 +1925,7 @@ impl Controller {
         }
         e.info.setStringValue(&ns(&info));
         e.info.setToolTip(Some(&ns(&info)));
+        boris_nostr::log(|| format!("feed drawn: {shown} shown in {:.0}ms", started.elapsed().as_secs_f64() * 1000.0));
     }
 
     /// The right-hand column while the feed is up: what the colours mean.
@@ -2840,6 +2862,16 @@ impl Controller {
             Msg::FeedNames(names) => {
                 self.ivars().state.borrow_mut().explore.names.extend(names);
                 self.render_feed();
+            }
+            // The saved trust answer, until the fresh one arrives.
+            Msg::FeedTrustCached(trust) => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.explore.trust.source == boris_nostr::TrustSource::Unknown {
+                        state.explore.trust = trust;
+                    }
+                }
+                self.render_feed_if_visible();
             }
             Msg::FeedTrust(trust) => {
                 {
