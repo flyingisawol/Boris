@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "boris-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "boris-mac"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "boris-core",
  "boris-nostr",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "boris-nostr"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "boris-core",
  "futures",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "boris-reader"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "boris-core",
  "chrono",
